@@ -37,7 +37,7 @@ class HttpServerManager:
             if dummy:
                 self.tokenizer = get_tokenizer("huggyllama/llama-7b", tokenizor_mode) 
 
-        self.req_id_to_out_inf = {}  # value type (out_str, metadata, finished, event)
+        self.req_id_to_out_inf = {}  # request_id -> asyncio.Queue of token chunks
 
         self.total_token_num = total_token_num
         self.max_req_input_len = max_req_input_len
@@ -63,48 +63,46 @@ class HttpServerManager:
         
         sampling_params.stop_sentences_to_token_ids(self.tokenizer)
 
-        self.send_to_router.send_pyobj((adapter_dir, prompt_ids, sampling_params, request_id))
-        event = asyncio.Event()
-        self.req_id_to_out_inf[request_id] = ("", {}, False, event)
-        
-        timeout_count = 0
-        while True:
-            try:
-                await asyncio.wait_for(event.wait(), timeout=5)
-                timeout_count = 0  # 收到响应，重置计数
-            except asyncio.TimeoutError:
-                timeout_count += 1
-                # 每 12 次超时（60秒）打印一次警告
-                if timeout_count % 12 == 0:
-                    print(f"[HttpServerManager] Request {request_id[:8]}... waiting (no response for {timeout_count * 5}s)")
-                pass
-            event.clear()
-            # request_id is aborted by the backend system for traffic control
-            if request_id not in self.req_id_to_out_inf:
-                yield "", {}, -1
-                break
-            out_str, metadata, finished, _ = self.req_id_to_out_inf[request_id]
-            if len(metadata) != 0 or finished:
-                self.req_id_to_out_inf[request_id] = ("", {}, finished, event)
-                if len(metadata) != 0:
-                    metadata["prompt_tokens"] = prompt_tokens
-                yield out_str, metadata, finished
-            if finished:
+        # Keep every token: Event wakeups can coalesce before HTTP drains them.
+        outputs = asyncio.Queue()
+        self.req_id_to_out_inf[request_id] = outputs
+        try:
+            self.send_to_router.send_pyobj((adapter_dir, prompt_ids, sampling_params, request_id))
+            timeout_count = 0
+            while True:
                 try:
-                    del self.req_id_to_out_inf[request_id]
-                except:
-                    pass
-                break
+                    out_str, metadata, finished = await asyncio.wait_for(outputs.get(), timeout=5)
+                    timeout_count = 0
+                except asyncio.TimeoutError:
+                    timeout_count += 1
+                    if timeout_count % 12 == 0:
+                        print(f"[HttpServerManager] Request {request_id[:8]}... waiting (no response for {timeout_count * 5}s)")
+                    continue
+                if request_id not in self.req_id_to_out_inf:
+                    yield "", {}, -1
+                    break
+                if len(metadata) != 0 or finished:
+                    metadata = dict(metadata)
+                    if metadata:
+                        metadata["prompt_tokens"] = prompt_tokens
+                    yield out_str, metadata, finished
+                if finished:
+                    break
+        finally:
+            if self.req_id_to_out_inf.get(request_id) is outputs:
+                del self.req_id_to_out_inf[request_id]
         return
 
     async def abort(self, request_id):
         abort_req = AbortReq(req_id=request_id)
         self.send_to_router.send_pyobj(abort_req)
-        try:
-            del self.req_id_to_out_inf[request_id]
-        except:
-            pass
+        self._abort_request_locally(request_id)
         return
+
+    def _abort_request_locally(self, request_id):
+        outputs = self.req_id_to_out_inf.pop(request_id, None)
+        if outputs is not None:
+            outputs.put_nowait(("", {}, -1))
 
     async def handle_loop(self):
         while True:
@@ -114,25 +112,16 @@ class HttpServerManager:
                 for req_id, text, metadata, finished, abort in recv_ans.reqs_infs:
                     try:
                         if not abort:
-                            if req_id not in self.req_id_to_out_inf:
+                            outputs = self.req_id_to_out_inf.get(req_id)
+                            if outputs is None:
                                 continue
-                            _, _, _, event = self.req_id_to_out_inf[req_id]
-                            self.req_id_to_out_inf[req_id] = (
-                                text,
-                                metadata,
-                                finished,
-                                event,
-                            )
-                            event.set()
+                            outputs.put_nowait((text, metadata, finished))
                         else:
-                            del self.req_id_to_out_inf[req_id]
+                            self._abort_request_locally(req_id)
                     except:
                         pass
             elif isinstance(recv_ans, BatchAbortReq):
                 for req_id in recv_ans.reqs:
-                    try:
-                        del self.req_id_to_out_inf[req_id]
-                    except:
-                        pass
+                    self._abort_request_locally(req_id)
 
         return

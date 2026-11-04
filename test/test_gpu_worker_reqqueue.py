@@ -245,9 +245,15 @@ class TestProcessRequests:
         # 处理请求
         responses = await worker._process_requests()
         
-        # 应该能处理多个 adapter 的请求
-        assert len(responses) == 2
+        # Each adapter emits its prefill token and the first decode token.
+        assert len(responses) == 4
         assert all(response['success'] for response in responses)
+        for request in (req1, req2):
+            delivered = [response for response in responses
+                         if response['request_id'] == request.request_id]
+            assert [response['metadata']['completion_tokens'] for response in delivered] == [1, 2]
+            assert delivered[0]['output_ids'] == request.prompt_ids + [42]
+            assert delivered[1]['output_ids'] == request.prompt_ids + [42, 42]
 
 
 class TestRunWithReqQueue:

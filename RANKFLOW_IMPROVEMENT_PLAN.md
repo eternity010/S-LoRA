@@ -5,6 +5,9 @@
 本记录承接代码复查和研究方向讨论，用于逐项处理问题。已复现的问题、
 尚待验证的实现风险、研究假设分别记录，不能相互替代。
 
+2026-11-04 补充：[FIX-04 / FIX-05：输出 token 完整性修复及 L40 单卡复验](docs/changelog/2026-11-04-token-delivery-fixes.md)。
+这两项不代表 CHECK-01 双 Worker GPU 验证或 CHECK-02 修复已经完成。
+
 ## 当前基线与推进原则
 
 - 仓库：`/home/hzheng/S-LoRA`。

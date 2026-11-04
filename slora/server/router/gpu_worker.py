@@ -1452,16 +1452,16 @@ class GPUWorker:
                             'completion_tokens': len(req.output_ids),
                             'gen_metadata': new_gen_metadata
                         }
-                        if is_finished:
-                            responses.append({
-                                'request_id': req.request_id,
-                                'worker_id': self.worker_id,
-                                'output_ids': output_ids,
-                                'metadata': metadata,
-                                'success': True,
-                                'error': None,
-                                'finished': is_finished
-                            })
+                        # Prefill emits a token even when the request continues decoding.
+                        responses.append({
+                            'request_id': req.request_id,
+                            'worker_id': self.worker_id,
+                            'output_ids': output_ids,
+                            'metadata': metadata,
+                            'success': True,
+                            'error': None,
+                            'finished': is_finished
+                        })
 
                     # 处理新批次中已完成的请求
                     if has_new_finished:
