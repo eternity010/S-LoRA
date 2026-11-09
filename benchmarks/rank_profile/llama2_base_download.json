@@ -1,0 +1,18 @@
+{
+  "checked_on": "2026-11-09",
+  "repo_id": "meta-llama/Llama-2-7b-hf",
+  "revision": "01c7f73d771dfac7d292323805ebc428287df4f9",
+  "metadata_source": "Pinned Hugging Face public model API; non-LFS checksums are Git blob IDs, not raw-file SHA-1 or SHA-256. LFS checksums refer to full payloads.",
+  "metadata": [
+    {"filename": "config.json", "bytes": 609, "git_blob_sha1": "34f901200fa131819b355bc4bed876c957a77a5a"},
+    {"filename": "generation_config.json", "bytes": 188, "git_blob_sha1": "aa1b3d3486df56a0699ce90c33283b13556fb5a3"},
+    {"filename": "model.safetensors.index.json", "bytes": 26788, "git_blob_sha1": "8b6245796e966e50960a317e4a54aa7bf73b0186"},
+    {"filename": "tokenizer.model", "bytes": 499723, "sha256": "9e556afd44213b6bd1be2b850ebbbd98f5481437a8021afaf58ee7fb1818d347"},
+    {"filename": "tokenizer.json", "bytes": 1842767, "git_blob_sha1": "a6e931b92caff4c79c5c56282f1e89569a0ae558"},
+    {"filename": "tokenizer_config.json", "bytes": 776, "git_blob_sha1": "2ef41cbc275000b29afe157ba487f0530b8c26dc"},
+    {"filename": "special_tokens_map.json", "bytes": 414, "git_blob_sha1": "451134b2ddc2e78555d1e857518c54b4bdc2e87d"},
+    {"filename": "LICENSE.txt", "bytes": 7020, "git_blob_sha1": "51089e27e6764fb9f72c06a0f3710699fb6c9448"},
+    {"filename": "USE_POLICY.md", "bytes": 4766, "git_blob_sha1": "abbcc199b2d1e4feb5d7e40c0bd67e1b0ce29e97"},
+    {"filename": "README.md", "bytes": 22295, "git_blob_sha1": "d5e727b905180db6bf64e9d93b05cced4d035929"}
+  ]
+}

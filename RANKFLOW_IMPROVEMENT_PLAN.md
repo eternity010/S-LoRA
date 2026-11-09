@@ -32,8 +32,8 @@
 | 1 | FIX-01 | 补齐 adapter 加载及 prefill 阶段的负载可见性 | run2 6978 个生命周期快照及 72 次非零 prefilling 上报通过检查 | 当前两卡套件通过 |
 | 2 | FIX-02 | 修正批次准入中已驻留 adapter 的显存重复计数 | run2 观察到 9 次旧预算误拒候选，无预算校验错误 | 当前两卡套件通过 |
 | 3 | FIX-03 | 隔离推理 token 缓冲区与原始 prompt | run2 49058 个请求阶段样本无 prompt 长度漂移 | 当前两卡套件通过 |
-| 4 | CHECK-01 | 验证乐观预增与 Worker 上报的因果对齐 | CPU 确定性复现并通过修复回归，真实影响未量化 | 实现完成，待 GPU 验证 |
-| 5 | CHECK-02 | 核对 Router 缓存目录与 GPU 实际驻留集合 | 代码路径存在风险，触发频率未量化 | 待核查 |
+| 4 | CHECK-01 | 验证乐观预增与 Worker 上报的因果对齐 | L40 双 Worker 36/36 完成，18 次未覆盖上报的贡献被保留 | 当前双 Worker GPU 套件通过 |
+| 5 | CHECK-02 | 核对 Router 缓存目录与 GPU 实际驻留集合 | 已实现快照同步和未知状态隔离，35 项专项 CPU 回归通过 | 实现完成，待 GPU 验证 |
 | 6 | EXP-01 | 区分旧系数结果，建立修正后版本基线 | 已发现版本与数据时间差异 | 待处理 |
 | 7 | METHOD-01 | 评估批次准入感知的请求等待代价路由 | 方法假设，尚未实现或验证 | 待设计 |
 
@@ -366,6 +366,24 @@ summary 增加 `dispatch_accounting`，其中 `noncovering_reports_preserved` �
 输出目录运行扩展后的套件，命令见 `benchmarks/GPU_FIX_VALIDATION.md`。
 本项实现、测试及说明随本次 CHECK-01 提交保存；GPU 复验仍待进行，未推送远端。
 
+### L40 GPU 复验（2026-11-04）
+
+用户执行扩展套件，诊断目录为
+`benchmarks/routing_comparison_results/l40_check01_gpu_validation/run1/` 下的
+`dp-gpu-fix-validation/diagnostics/server_20261104_212605_907583/`。
+36 个请求全部完成，两个 Worker 各完成 18 个，最终确认水位均为 18，待确认
+集合及合成负载归零。summary 和只读离线复检均为 `passed`，errors 与
+missing_coverage 为空；17 份关键源码哈希匹配当时工作区。
+
+实际观察到 18 次未覆盖确认的上报交错，相关请求贡献仍被保留。例如 Worker 1
+仅确认编号 1，编号 2 尚未确认，Router 将队列长度从上报的 1 合成为 2，
+保留额外的 397 RWPT。该次数是上报事件数，不是独立请求数。
+结束前另追加了 4 条合法上报，离线统计 accepted_reports 为 3317，原 summary
+为 3313，其他验收结果一致；没有改写原 summary。
+
+这证明当时版本在该双 Worker 正确性套件中通过，不是性能收益结论，也不代替
+后续 CHECK-02 版本的 GPU 验证。
+
 ## CHECK-02：缓存命中信号是否反映 GPU 实际驻留
 
 相关代码：
@@ -376,15 +394,207 @@ summary 增加 `dispatch_accounting`，其中 `noncovering_reports_preserved` �
   `check_and_evict_by_threshold()`。
 - `slora/server/router/model_infer/model_rpc.py`：`exposed_load_adapters()`。
 
-底层加载流程可以触发淘汰，但 Worker 的 `_load_adapters()` 主要向本地目录
-添加新加载的 adapter。需确认底层加载触发的所有淘汰都能同步移除本地记录，
-不能只检查请求完成时的显式淘汰路径。
+### 核查结论（2026-11-04）
 
-先用模拟“加载 B 时淘汰 A”验证上报集合，再决定采用驻留集合快照还是变更回传。
-区分 Router 观测命中与实际执行命中；不能把缓存元数据失真误判为缓存机制收益。
-实际触发频率和对现有命中率数据的影响尚未量化。
+风险已确认。本轮只做代码核查与 CPU 见证测试，不修改生产代码、不运行 GPU，
+不提交 Git；此前 CHECK-01 实现不在该次审计修改范围内。
+
+底层 `InferAdapter.load_adapters()` 可以调用阈值淘汰，但淘汰结果只保存在局部
+变量，没有通过 `ModelRpcServer.exposed_load_adapters()` 返回给 Worker。
+Worker 的 `_load_adapters()` 在操作后刷新 `resident_adapter_cells`，却仅向
+`adapter_cache` 添加新 adapter，不删除内部淘汰的目录。上报仍从后者取集合。
+因此 FIX-02 的显存准入账目可以正确，而 Router 的缓存亲和性信号同时错误。
+
+新增 `benchmarks/tests/test_routing_experiment/test_cache_residency_audit.py`：
+只替换 GPU 存储和加载/淘汰，真实调用 Worker、RPC 服务入口、状态上报、
+CHECK-01 对账、Router 评分和命中统计。使用空的活跃批次集合，A 可被淘汰；
+内部淘汰场景的模拟驻留占用高于默认 90% 阈值，但没有运行实际 GPU 淘汰策略。
+这验证的是“内部淘汰发生后，元数据是否正确同步”，不代表已测得生产触发概率。
+
+| 场景 | 底层驻留快照 | 最终上报目录 | 结论 |
+|---|---|---|---|
+| 普通加载、无淘汰（对照） | A、B | A、B | 最终一致 |
+| 加载 B 时内部淘汰 A | B | A、B | A 被持续误报为命中 |
+| 成功预加载 B、无淘汰 | A、B | A | B 驻留但被漏报 |
+| 淘汰 A 后加载失败 | 空 | A | 已淘汰项在失败后的上报中仍存在 |
+
+另一个窗口发生在普通加载的 `_cooperative_checkpoint()`：实际驻留快照已刷新，
+`adapter_cache` 尚未添加 B，就可能发出一份缺少 B 的状态；成功加载后的最后
+一次上报能够补上 B，但不能清除已被内部淘汰的 A。
+
+主问题的确定性见证：底层仅有 B，Worker 最终上报 A、B；状态经过 CHECK-01
+的合法会话/确认水位检查后，Router 对不存在于底层的 A 仍给出 **1.0 分**，
+并将一次路由记为 `cache_hits=1`。这证明错误内容会进入评分和命中统计，
+并非只是尚未抵达的旧网络消息。该见证只使用一个候选 Worker，不据此声称
+已经测得多 Worker 派发变化或性能损失。RR 的缓存观测也读取同类上报，但
+RR 的轮询选择本身不使用缓存评分。
+
+5 项审计见证全部通过；其中 1 项是正常对照，4 项用于确认现存不一致，
+“通过”表示成功复现缺陷，不表示 CHECK-02 已修复。连同 CHECK-01、显存准入
+和 prefill 可见性相关检查，共 **113 passed**。后续修复时应将风险见证改为
+断言上报与有效驻留集合一致的回归测试，不能继续将陈旧行为当作期望结果。
+
+尚未量化现有 max_lora_ratio=0.2 等正式配置中的触发频率、持续时间或性能
+影响。预加载路径在此前关闭主动复制的正式实验中没有启用，不能用其漏报
+解释那些实验。现有 GPU 套件主要检查负载和预算，尚未要求缓存集合与实际
+驻留严格一致；因此先前 run2 通过也不能排除此风险。
+
+下一步先设计缓存目录与有效驻留快照的统一更新，并覆盖加载成功、内部淘汰、
+预加载、操作失败和快照查询失败等路径，再测量真实运行中的影响。
+
+### 实现与 CPU 回归（2026-11-09）
+
+默认 DP 内存池的目录已统一派生自有效驻留快照；`cache_state_valid` 贯通上报
+和 Router 消费，查询失败不沿用旧缓存奖励，也不当成未命中。未知状态不影响
+Worker 健康和 CHECK-01 的确认/负载对账。新增未知观察数量和有效观察分母。
+预加载补充上报，正常加载/淘汰不再独立增删默认路径目录；BMM 和无池路径
+保持原维护方式。未改变路由权重、准入预算或底层淘汰策略。
+
+35 项 CHECK-02 专项通过，主相关回归 492 passed、8 个既有失败排除；副本管理
+性质检查另有 60 passed。诊断已补充缓存目录/有效性及对应驻留快照。
+本轮未启动 GPU、未提交或推送；专门的真实淘汰 GPU 验证和性能影响仍待测量。
+完整边界、测试方式及后续验收见
+[CHECK-02 修复记录](docs/changelog/2026-11-09-cache-residency-consistency.md)。
+
+### CHECK-02 专项 GPU 验证准备（2026-11-09）
+
+已新增独立套件 `dp-cache-residency-validation`，运行方法和验收边界见
+`benchmarks/CACHE_RESIDENCY_VALIDATION.md`。仅一个 Worker：清空后用 15 个
+rank-64 逻辑别名填至 3840/4096 cells，再通过普通加载 rank-16 adapter
+触发底层内部淘汰。逐步保存后端真实驻留、Worker 目录与 Router 已应用的
+匹配水位快照；请求实际被淘汰的 A 验证未命中，再请求 A 验证复用，最后清空。
+
+控制入口只在专用验证环境中开启，不增加公共 API；观察探针不刷新元数据，
+不修改生产淘汰策略。无真实淘汰或复用覆盖不足为 `incomplete`，集合/账目/请求
+错误为 `failed`，不能仅凭请求成功给出通过。仍不是性能实验。
+
+新增 42 项 CPU 协议检查通过；含既有 CHECK-02、CHECK-01、路由和准入的
+主回归为 534 passed、8 deselected，排除项与前轮相同，没有新增排除。
+只读核对本机模型配置和 CLI dry-run 均成功。本轮未启动 GPU，待用户运行后
+检查 `cache_validation_summary.json`，再决定 CHECK-02 是否完成验收。
 
 ## EXP-01：版本一致性与修正后基线
+
+### 多 rank 扩展准备（2026-11-09）
+
+用户考虑在新实验中加入 rank-128，并明确优先选择兼容的公开已训练权重。
+已有路由/负载/准入代码按配置处理 rank，BGMV 源码列有 128，但不据此宣称
+当前 GPU 已完成端到端支持验证。本轮新增 CPU 兼容性工具、128 的负载与
+512-cell 准入回归，并准备两条内核路径的手动 GPU 检查；profiling 准备工具
+补齐 Safetensors 输入、禁止向上扩张 rank。旧实验默认模型、rank、beta 不变。
+
+公开候选尚未确认与当前第一代 LLaMA-7B 匹配：已核实的 CCDS-Scaling
+rank-128 Q/K/V/O adapter 基于 LLaMA-2-7B，未下载或冒充兼容模型。
+当前尚无可用的新 rank-128 权重，GPU 和 L40/rank-128 的 beta 校准未执行。
+细节、候选固定修订与后续命令见 `benchmarks/rank_profile/RANK128_SUPPORT.md`。
+本轮主 CPU 回归 570 passed，16 项 GPU 检查 skipped，8 个已知历史失败排除
+保持不变。原有 rank-16/64 文件通过新的 CPU 结构及形状检查；没有新权重下载，
+没有 GPU 运行、Git 提交或推送。
+
+### LLaMA-2 补充模型资产准备（2026-11-09）
+
+保留当前 LLaMA-7B，新模型作为补充对象，先分离跨模型 16/64 对照与后续
+rank-128 扩展。已筛出声明基于同一 `meta-llama/Llama-2-7b-hf` 的原生候选：
+农业指令 rank-16、dfurman Instruct rank-64、CCDS MMLU rank-128。
+三份固定修订的配置通过 CPU 检查，远程 Safetensors 头部的 32 层 Q/K/V/O、
+256 个 A/B 张量和 rank 维度也通过检查；只读约 34--35 KB 头部，没有下载完整权重。
+
+官方基础模型两份 Safetensors 的发布方 LFS SHA-256 与固定修订的 NousResearch
+镜像一致，但未本地重算整文件，也未证明 tokenizer/config 逐项等同；不将镜像
+作为绕过原模型许可或访问条件的依据。adapter 的许可缺失/unknown 仍须核实。
+
+最小完整权重集合约 13.36 GiB，当前软配额仅余约 15.03 GiB，下载后余量紧张。
+本轮只准备清单与方案，不下载大文件，不运行 GPU、不修改旧默认配置、不提交。
+资产清单离线检查及既有 rank-128 专项共 31 passed，不能当作 GPU 通过。
+固定修订、字节数、发布方 SHA、头部校验值和排除原因见
+`benchmarks/rank_profile/llama2_assets.json`；后续步骤见
+`benchmarks/rank_profile/LLAMA2_EXPERIMENT_PLAN.md`。
+
+许可/空间后续复核：`/disk14T_1/hzheng` 与 `/disk14T_2/hzheng` 均属于当前用户，
+权限检查可写且用户块配额未设置，后者剩余约 13.02 TiB。拟将新模型单独放入
+`/disk14T_2/hzheng/models`，不需要删除旧资产腾挪 `/home`；没有创建目录或下载。
+CCDS rank-128 权重许可仍不明确，新增优先候选
+`EleutherAI/Llama-2-7b-hf-warmup` 的固定修订及 `checkpoint-106`：模型卡明确
+声明 llama2，配置和远程 256 张量头部通过检查，仍不是整文件或 GPU 验证。
+rank-16 模型卡声明 llama2，rank-64 明确限研究、无不受限再分发许可证明。
+官方基础模型 gated 访问仍需用户自行确认；没有读取账号凭据或接受条款。
+完整固定信息及权限边界已同步到上述 JSON/方案，旧实验默认设置不变。
+许可/空间离线检查增补后，同组 CPU 测试 34 passed（1 个既有弃用提示）。
+
+另新增 `benchmarks/rank_profile/download_llama2_adapters.py`，仅下载上述三档
+LoRA，rank-128 使用 EleutherAI，三档含配置/模型卡共 832.12 MiB。固定修订和
+全文件 SHA-256，curl 断点续传、校验后发布，保存每档本地检查 receipt；不下载
+基础模型、不占 GPU、不修改旧默认。默认目录在数据盘，支持 dry-run、离线复查。
+含 17 项下载安全测试的同组 CPU 回归为 51 passed（1 个既有弃用提示），实际
+完整权重下载留给用户执行，不能把替身网络测试误记成已下载。
+
+实际下载更新（2026-11-09）：用户通过命令级 `127.0.0.1:7890` 代理完成
+rank-16/64/128 三档下载，存于 `/disk14T_2/hzheng/models/llama2-adapters/rank*`，
+其中 rank-128 为 EleutherAI `checkpoint-106`，不是 CCDS。随后独立离线
+`--verify-only` 退出码 0：九份权重/配置/README 文件大小及 SHA-256 全部通过，
+三档各 256 个 F32 张量的全层 Q/K/V/O 结构通过。本地 receipt 记录实际来源；
+原始候选 JSON 中未下载标记保留其初筛快照含义。不下载基础模型、不运行 GPU，
+不将结构检查视为端到端推理通过，旧实验默认不变，未提交。
+
+基础模型下载准备：新增 `benchmarks/rank_profile/download_llama2_model.py` 和
+`llama2_base_download.json`，仅取官方固定修订的两份 Safetensors 及 10 个小文件，
+约 12.554 GiB，默认目标 `/disk14T_2/hzheng/models/llama2-7b`。复用已测试的
+curl 续传/发布逻辑，补充小文件 Git blob 校验和 token 经 stdin 传递，不把
+token 放命令参数、认证文件或 receipt；须用户自行确认官方批准及条款。
+支持 metadata-only、dry-run、离线复查；无镜像回退。检查 323 个 tensor（含
+32 个 FP32 rotary buffer），不误判为全 F16。含新 24 项的 CPU 检查共
+75 passed（1 个既有弃用提示）。未下载完整基础模型、未读取用户凭据、未启动
+GPU、未修改实验默认或提交 Git；实际下载命令见 LLaMA-2 方案。
+
+NousResearch 路线核查与适配：为脚本加入显式 `--source nousresearch`（默认
+仍官方），固定修订 `8efe6c9b93655b934e27bd9981e3ec13e55aee9d`，默认独立目录
+`/disk14T_2/hzheng/models/llama2-7b-nousresearch`。公开小文件匿名访问及 SHA-256
+通过，两个大分片的发布方哈希与官方一致，但未完整下载。单独固定镜像小文件
+清单，不把 tokenizer/config 的差异说成全仓库等价；排除 pad_token_id=32000
+的非必需 generation_config。镜像模式不读取/发送 HF_TOKEN、失败不自动回退，
+仍须用户确认许可。新增 12 项后同组 CPU 回归 87 passed（1 个既有弃用提示）。
+另外真实 CPU tokenizer 加载发现当前 slora 缺 sentencepiece，auto 模式报
+ImportError；未继续 slow/样例编码、未安装/升级环境，临时小文件已清理。
+下载不受该缺包影响，推理验证仍待完成，未运行 GPU、切换模型默认或提交 Git。
+
+实际基础模型完成（2026-11-09）：第二分片 curl 18 中断后由用户续传完成，
+NousResearch LLaMA-2-7B 存于 `/disk14T_2/hzheng/models/llama2-7b-nousresearch`。
+独立 `--source nousresearch --verify-only` 退出码 0：两个分片的本地完整
+SHA-256 与固定官方发布方哈希一致，九份镜像小文件和 323-tensor 结构检查通过。
+另将 rank-16/64/128 对实际本地模型 config 做 CPU 复查，三档各 256 个张量
+结构及文件检查通过；不等于数值推理或 GPU 验收通过。下载 receipt 已由脚本保存，
+原始 JSON 仍保留初筛快照，不把旧未下载标志当作当前本地状态。
+sentencepiece 仍缺失；后续先补依赖和 CPU tokenizer 验证，再做 GPU 正确性
+检查及 CHECK-02，之后才校准 beta/w2 和正式实验。未改环境、默认参数或提交。
+
+Tokenizer 后续完成（2026-11-09）：按用户要求只补装 sentencepiece 0.2.1
+二进制包（`--no-deps`），PyTorch 2.0.1+cu118、Transformers 4.30.2、tokenizers
+0.13.3、protobuf 6.33.2 不变。通过真实 get_tokenizer + 本地文件离线检查，
+auto/slow 各 8 个样例往返、BOS、批编码/padding 及 ID 范围通过，7 个常规样例
+两模式 ID 一致；显式 `<s>` 模板样例的两模式编码有差异但各自可原样解码，
+未强行修改配置。原 LLaMA-7B 另有 7 个样例 CPU 往返通过。CUDA 未初始化，
+安装后相关 CPU 回归 87 passed（1 个既有弃用提示）。模型/tokenizer 文件和
+运行默认未改，未提交；CPU 准备完成，GPU 推理与 CHECK-02 仍待验收。
+
+### Git 工作区整理与本地提交（2026-11-09）
+
+- `fd99a26`：CHECK-02 缓存驻留同步、未知状态隔离及专门淘汰验证协议。
+- `3cfa03f`：原生 rank-128 结构检查、Safetensors profiling 输入、禁止向上
+  扩张 rank，以及负载/准入和可选 GPU 内核回归。
+- LLaMA-2 固定资产清单、官方/NousResearch 下载工具和实际环境/验证记录，
+  随本次最后一组提交保存。仅提交源码、测试、元数据及文档，不打包权重、
+  实验运行输出、认证文件或环境二进制；本轮不推送远端。
+
+测试整理：删除一份只读历史快照测试文件（原 8 个用例），将必要的已选 adapter
+清单检查并入下载行为测试（新增 3 个参数化用例）；保留历史许可/配额文档，
+不再把这些记录中的常量当成运行正确性。去除缓存审计的一处调试打印，所有
+状态/缓存/淘汰/认证/续传断言及 GPU kernel 检查仍保留，不通过删测试掩盖失败。
+
+验证：相关 CPU 主回归 612 passed、16 skipped、8 deselected；16 项均为
+显式隐藏 CUDA 后跳过的 GPU 检查，8 项为此前确认的历史失败，没有新增排除。
+副本管理性质测试另有 60 passed。下载/rank 专项 82 passed 是主回归子集，
+不额外相加。`git diff --check` 通过，CHECK-02 与 rank-128 的真实 GPU 验收
+仍待完成，CPU 通过不代表性能收益或可直接用于正式论文结果。
 
 ### 已确认的情况
 
@@ -457,9 +667,11 @@ summary 增加 `dispatch_accounting`，其中 `noncovering_reports_preserved` �
 - [x] FIX-02：完成修复、CPU 回归及 run2 两卡 GPU 验证。
 - [x] FIX-03：完成 prompt 隔离、CPU 回归及 run2 两卡 GPU 验证。
 - [x] CHECK-01：完成 CPU 确定性复现、因果账本实现及相关回归。
-- [ ] CHECK-01：完成扩展套件的 GPU 验证。
-- [ ] CHECK-02：核查 GPU 驻留集合与上报缓存目录一致性。
+- [x] CHECK-01：完成 L40 扩展套件的双 Worker GPU 验证，实际覆盖未确认上报交错。
+- [x] CHECK-02：完成代码核查及 CPU 见证，确认内部淘汰误报、预加载漏报等风险。
+- [x] CHECK-02：实现缓存元数据同步修复及 CPU 回归。
+- [ ] CHECK-02：完成专门的缓存集合一致性及真实淘汰 GPU 验证。
 - [ ] EXP-01：建立版本明确、修正后的实验基线。
 - [ ] METHOD-01：完成测量与设计，再决定是否实现。
 
-下一步为 CHECK-01 的 GPU 验证；其余核查、性能实验与方法研究尚未完成。
+下一步为 CHECK-02 的专门 GPU 验证；性能实验与方法研究尚未完成。

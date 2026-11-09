@@ -1,0 +1,272 @@
+{
+  "schema_version": 1,
+  "checked_on": "2026-11-09",
+  "status": "metadata_and_adapter_headers_checked",
+  "weight_payload_downloaded": false,
+  "gpu_validated": false,
+  "default_experiments_changed": false,
+  "base_model": {
+    "repo_id": "meta-llama/Llama-2-7b-hf",
+    "revision": "01c7f73d771dfac7d292323805ebc428287df4f9",
+    "gated": "manual",
+    "license": "llama2",
+    "weights_format": "safetensors",
+    "weight_bytes": 13476876272,
+    "weights": [
+      {
+        "filename": "model-00001-of-00002.safetensors",
+        "bytes": 9976578928,
+        "publisher_lfs_sha256": "4ec71fd53e99766de38f24753b30c9e8942630e9e576a1ba27b0ec531e87be41"
+      },
+      {
+        "filename": "model-00002-of-00002.safetensors",
+        "bytes": 3500297344,
+        "publisher_lfs_sha256": "41780b5dac322ac35598737e99208d90bdc632a1ba3389ebedbb46a1d8385a7f"
+      }
+    ],
+    "metadata_mirror": {
+      "repo_id": "NousResearch/Llama-2-7b-hf",
+      "revision": "8efe6c9b93655b934e27bd9981e3ec13e55aee9d",
+      "safetensors_publisher_hashes_match_official": true,
+      "tokenizer_and_other_files_equivalence_verified": false,
+      "note": "Metadata comparison only; not a license or gated-access bypass."
+    },
+    "architecture_from_mirror_config": {
+      "model_type": "llama",
+      "hidden_size": 4096,
+      "num_hidden_layers": 32,
+      "num_attention_heads": 32,
+      "num_key_value_heads": 32,
+      "vocab_size": 32000,
+      "max_position_embeddings": 4096,
+      "rms_norm_eps": 0.00001,
+      "torch_dtype": "float16"
+    }
+  },
+  "adapters": [
+    {
+      "rank": 16,
+      "repo_id": "bagasbgs2516/llama2-agriculture-lora",
+      "revision": "1a6ff6d96f66a639ebab9686845b18f4779e3d1a",
+      "declared_base_model": "meta-llama/Llama-2-7b-hf",
+      "lora_alpha": 32,
+      "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj"],
+      "filename": "adapter_model.safetensors",
+      "bytes": 67143296,
+      "publisher_lfs_sha256": "38d7c626673dc86ab5a8df7275ec63ceb397980d654e4b3cc1b2b0d35f1ec83b",
+      "remote_header_bytes": 34424,
+      "remote_header_sha256": "898abbeb9d9baa22f61a0216a929ab83bc097e3316740ef94442f73121a71c97",
+      "tensor_count": 256,
+      "dtype": "F32",
+      "shape_check": "passed_all_32_layers_qkvo_A_B",
+      "training_source": "model_card_agriculture_instruction_finetuning",
+      "license_metadata": null,
+      "model_card_license_statement": "LLaMA-2 Community License Agreement",
+      "full_file_sha256_verified_locally": false,
+      "gpu_validated": false
+    },
+    {
+      "rank": 64,
+      "repo_id": "dfurman/Llama-2-7B-Instruct-v0.1",
+      "revision": "7f17cfaf9004c7beaedc45faab0f7af493235472",
+      "declared_base_model": "meta-llama/Llama-2-7b-hf",
+      "lora_alpha": 16,
+      "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj"],
+      "filename": "adapter_model.safetensors",
+      "bytes": 268470272,
+      "publisher_lfs_sha256": "0c8bf9562024a294e6cf0668d48975fa3599dedb86d94d267acc4d1f1cd9bd42",
+      "remote_header_bytes": 34808,
+      "remote_header_sha256": "92188bd94fa01e6f460047d5d1f5a721f8db3a9cbb84648c6698a7409f7a5164",
+      "tensor_count": 256,
+      "dtype": "F32",
+      "shape_check": "passed_all_32_layers_qkvo_A_B",
+      "training_source": "model_card_qlora_dolphin_and_open_platypus",
+      "license_metadata": "unknown",
+      "model_card_usage_statement": "research applications only",
+      "full_file_sha256_verified_locally": false,
+      "gpu_validated": false
+    },
+    {
+      "rank": 128,
+      "repo_id": "CCDS-Scaling/llama2-7b-mmlu-mid-ppl-p0.025-lora-seed3-linear-1epoch",
+      "revision": "d76ee7e006dac2228b76da4c1b3361c7a762e45b",
+      "declared_base_model": "meta-llama/Llama-2-7b-hf",
+      "lora_alpha": 512,
+      "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj"],
+      "filename": "adapter_model.safetensors",
+      "bytes": 536906096,
+      "publisher_lfs_sha256": "8a338062dc52b9d0c91eda76fdce6248ae3b32711b95cf89221a0a7162c37fd6",
+      "remote_header_bytes": 35176,
+      "remote_header_sha256": "fc0c2249eeb54cc393a020b692e9428c3d23af71182d734280e02b6038958aec",
+      "tensor_count": 256,
+      "dtype": "F32",
+      "shape_check": "passed_all_32_layers_qkvo_A_B",
+      "training_source": "https://github.com/oseyosey/CCDS",
+      "license_metadata": null,
+      "note": "The training-code license must not be treated as an adapter-weight license.",
+      "full_file_sha256_verified_locally": false,
+      "gpu_validated": false
+    }
+  ],
+  "excluded_examples": [
+    {
+      "repo_id": "LoRA-TMLR-2024/openwebmath-lora-rank-64-20B-tokens",
+      "revision": "cb8e3833e056ca121a182a8e05e86239eaaf3a2e",
+      "reason": "Includes gate_proj/up_proj/down_proj; the current backend must not silently drop MLP LoRA."
+    },
+    {
+      "repo_id": "abcdabcd987/gsm8k-llama2-7b-lora-16",
+      "revision": "636b5eb8da724edae406ba69ef90fd06478e6df7",
+      "reason": "Includes MLP LoRA; adapter directory also contains training_args.bin, which is not an inference weight."
+    },
+    {
+      "repo_id": "osunlp/LlaSMol-Llama2-7B",
+      "revision": "cc31c2321d1059a017d1bcaa7d400b0856819ec9",
+      "reason": "Includes MLP LoRA."
+    },
+    {
+      "repo_id": "dianaciupeiu/llama2-7b-lora-adapter",
+      "revision": "a87bd6d489badf73f2254923242bf6fac43b159c",
+      "reason": "Only q_proj/v_proj; the current four-projection pooled loader expects K/O tensors too."
+    },
+    {
+      "repo_id": "udibkl/llama27b-initial-trained-lora-adapter",
+      "reason": "Sequence classification with classifier/score modules_to_save, not the target causal-LM adapter."
+    }
+  ],
+  "license_and_storage_review": {
+    "checked_on": "2026-11-09",
+    "legal_clearance_claimed": false,
+    "base_model": {
+      "license_url": "https://huggingface.co/meta-llama/Llama-2-7b-hf/blob/main/LICENSE.txt",
+      "acceptable_use_policy_url": "https://huggingface.co/meta-llama/Llama-2-7b-hf",
+      "public_terms_reviewed": true,
+      "fixed_revision_anonymous_raw_http_status": 401,
+      "user_account_access_verified": false,
+      "next_action": "User must confirm acceptance of the Llama 2 terms and official repository access; no credentials were read."
+    },
+    "original_candidates": [
+      {
+        "rank": 16,
+        "status": "model_card_declares_llama2",
+        "separate_license_file_present": false,
+        "source_url": "https://huggingface.co/bagasbgs2516/llama2-agriculture-lora/blob/1a6ff6d96f66a639ebab9686845b18f4779e3d1a/README.md"
+      },
+      {
+        "rank": 64,
+        "status": "model_card_research_only_hub_license_unknown",
+        "separate_license_file_present": false,
+        "unrestricted_redistribution_verified": false,
+        "source_url": "https://huggingface.co/dfurman/Llama-2-7B-Instruct-v0.1/blob/7f17cfaf9004c7beaedc45faab0f7af493235472/README.md"
+      },
+      {
+        "rank": 128,
+        "status": "no_weight_license_statement_found",
+        "readme_or_license_file_present": false,
+        "research_use_permission_verified": false,
+        "next_action": "Seek publisher permission or use the separately reviewed alternative; do not infer weight rights from the CCDS code license."
+      }
+    ],
+    "preferred_rank128_alternative": {
+      "repo_id": "EleutherAI/Llama-2-7b-hf-warmup",
+      "revision": "2f87fb3de5444a27557b30c2896c7a68609715ce",
+      "subfolder": "checkpoint-106",
+      "rank": 128,
+      "lora_alpha": 512,
+      "declared_base_model": "meta-llama/Llama-2-7b-hf",
+      "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj"],
+      "license_metadata": "llama2",
+      "license_source_url": "https://huggingface.co/EleutherAI/Llama-2-7b-hf-warmup/blob/2f87fb3de5444a27557b30c2896c7a68609715ce/README.md",
+      "filename": "checkpoint-106/adapter_model.safetensors",
+      "bytes": 536906096,
+      "publisher_lfs_sha256": "532bb385dc16f9ac2dc9fd9bdd0c417f7f84ea76f55491ad162c24b9b577927f",
+      "remote_config_sha256": "8241aaa0ecc5d877e25ced9174bccdd7b4170ae277ae4140969b597abbcd4544",
+      "remote_header_bytes": 35176,
+      "remote_header_sha256": "fc0c2249eeb54cc393a020b692e9428c3d23af71182d734280e02b6038958aec",
+      "tensor_count": 256,
+      "dtype": "F32",
+      "shape_check": "passed_all_32_layers_qkvo_A_B",
+      "training_source": "Model card: one-epoch LESS warmup checkpoint on a 5% fraction of princeton-nlp/less_data, not a production tenant workload.",
+      "full_file_sha256_verified_locally": false,
+      "gpu_validated": false,
+      "selected_in_runtime_config": false
+    },
+    "other_rank128_backups_reviewed": [
+      {
+        "repo_id": "EleutherAI/less-replication-7b-warmup",
+        "revision": "5d17ad381587ed163946ef272e45e55732c839f8",
+        "status": "license_metadata_missing_model_card_license_placeholder"
+      },
+      {
+        "repo_id": "DATA-ADAPT/adapt",
+        "revision": "a6cfee41bdb7aabb6a337028c260562bfcb707dd",
+        "status": "no_weight_license_statement_found"
+      }
+    ],
+    "storage_snapshot": {
+      "home_used_kib": 47154388,
+      "home_soft_quota_kib": 62914560,
+      "home_hard_quota_kib": 83886080,
+      "home_remaining_soft_bytes": 16138416128,
+      "minimum_weight_bytes": 14349395936,
+      "official_base_small_files_bytes": 2405346,
+      "recommended_models_root": "/disk14T_2/hzheng/models",
+      "recommended_path_created": false,
+      "temporary_write_probe_performed": false,
+      "candidate_directories": [
+        {
+          "path": "/disk14T_1/hzheng",
+          "owner_uid": 1024,
+          "writable_and_searchable_by_access_check": true,
+          "user_block_soft_quota_kib": 0,
+          "user_block_hard_quota_kib": 0,
+          "filesystem_available_bytes": 7963656970240
+        },
+        {
+          "path": "/disk14T_2/hzheng",
+          "owner_uid": 1024,
+          "writable_and_searchable_by_access_check": true,
+          "user_block_soft_quota_kib": 0,
+          "user_block_hard_quota_kib": 0,
+          "filesystem_available_bytes": 14315395125248
+        }
+      ],
+      "note": "Point-in-time quota, statvfs and access checks only; shared filesystem capacity is not a reservation. No files were deleted or moved."
+    }
+  },
+  "adapter_download_metadata": [
+    {
+      "rank": 16,
+      "repo_id": "bagasbgs2516/llama2-agriculture-lora",
+      "revision": "1a6ff6d96f66a639ebab9686845b18f4779e3d1a",
+      "files": [
+        {"remote_filename": "adapter_config.json", "local_filename": "adapter_config.json", "bytes": 677, "sha256": "7e28e3b0188927d14bd6e7a698aa460600f9940bcd9c8384f67855b87258ee31"},
+        {"remote_filename": "README.md", "local_filename": "README.md", "bytes": 3548, "sha256": "c99e06bc6868655918aa80012c0e2cc7729d735c134adf181febd350e7ef2ad9"}
+      ]
+    },
+    {
+      "rank": 64,
+      "repo_id": "dfurman/Llama-2-7B-Instruct-v0.1",
+      "revision": "7f17cfaf9004c7beaedc45faab0f7af493235472",
+      "files": [
+        {"remote_filename": "adapter_config.json", "local_filename": "adapter_config.json", "bytes": 474, "sha256": "4b730fb55593d073bf2cddc215dbcac9c27634eb0c2b42f41e1e51d04c186de6"},
+        {"remote_filename": "README.md", "local_filename": "README.md", "bytes": 8339, "sha256": "4354a9fa714fbeb6ceeeaaf7fdb5c7feb765b28e5df13481defb0be24ffe89fc"}
+      ]
+    },
+    {
+      "rank": 128,
+      "repo_id": "EleutherAI/Llama-2-7b-hf-warmup",
+      "revision": "2f87fb3de5444a27557b30c2896c7a68609715ce",
+      "files": [
+        {"remote_filename": "checkpoint-106/adapter_config.json", "local_filename": "adapter_config.json", "bytes": 1007, "sha256": "8241aaa0ecc5d877e25ced9174bccdd7b4170ae277ae4140969b597abbcd4544"},
+        {"remote_filename": "README.md", "local_filename": "README.md", "bytes": 2331, "sha256": "3888b43a775446aba294ac92d8862bfd9531f11118ae1f254c61c3febe967fd9"}
+      ]
+    }
+  ],
+  "verification_scope": {
+    "remote_headers_not_full_tensor_payload": true,
+    "publisher_file_hashes_not_recomputed": true,
+    "model_quality_or_training_claims_independently_verified": false,
+    "licenses_not_cleared_for_redistribution": true
+  }
+}

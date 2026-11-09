@@ -12,3 +12,50 @@ This directory contains the scripts used to build Figure 1(a).
 
 Generated checkpoints and raw results are runtime artifacts and are not
 stored in Git.
+
+Native rank-128 checkpoint integration, CPU compatibility checks, and the
+unexecuted GPU validation steps are documented in [RANK128_SUPPORT.md](RANK128_SUPPORT.md).
+The preparation tool also accepts an unsharded `adapter_model.safetensors` source.
+It can slice a native rank-128 source down, but never expands rank-64 to rank-128.
+
+LLaMA-2-7B native rank-16/64/128 candidates and download-size planning are in
+[LLAMA2_EXPERIMENT_PLAN.md](LLAMA2_EXPERIMENT_PLAN.md), with pinned metadata in
+[llama2_assets.json](llama2_assets.json). The initial candidate metadata is kept
+as a snapshot; the plan and local receipts record subsequent download status.
+The selected 16/64/128 adapters and NousResearch base model are now downloaded
+and locally checksum/shape verified. SentencePiece is installed and local CPU
+tokenizer checks pass; GPU validation remains pending and defaults are unchanged.
+The follow-up license review prefers the separately pinned EleutherAI warmup
+checkpoint for rank 128; the original CCDS candidate remains uncleared.
+The plan also records writable data-disk locations outside the home quota.
+
+To download only the three pinned adapters (832.12 MiB, no base model), run:
+
+```bash
+python benchmarks/rank_profile/download_llama2_adapters.py --research-only
+```
+
+Review the license conditions in the plan first. Files are stored under
+`/disk14T_2/hzheng/models/llama2-adapters` by default, with resumable `.part`
+files, full SHA-256 checks, and CPU-only configuration/header validation.
+Use `--dry-run` for a read-only plan or `--verify-only` to recheck local files.
+
+The official base-model downloader is `download_llama2_model.py` (12.554 GiB,
+two Safetensors shards plus tokenizer/config/license files). After obtaining
+official repository access and reviewing its terms, use `--license-confirmed
+--prompt-token` to enter a read token privately in the terminal. No credentials
+are read from disk or stored in receipts. `--metadata-only` checks the small
+files first; `--dry-run` and `--verify-only` do not need a token. See the plan
+for the per-command proxy and full invocation; base weights are not downloaded
+as part of preparing these scripts, and no runtime default is changed.
+
+An explicit `--source nousresearch --license-confirmed` selects the reviewed
+public mirror without reading/sending `HF_TOKEN`; no automatic fallback occurs.
+Its default output is `llama2-7b-nousresearch` beside the official model directory.
+Mirror auxiliary files have their own checksums; optional generation defaults
+are excluded because their padding ID is outside the vocabulary. Use the same
+`--source nousresearch` when verifying. The current slora environment now has
+`sentencepiece==0.2.1`; the existing fast/slow loader passes local CPU
+round-trip, BOS, batch and padding checks without changing Torch/Transformers
+or protobuf. Literal special-token strings can still tokenize differently
+between fast/slow modes. Full GPU inference is not yet validated.

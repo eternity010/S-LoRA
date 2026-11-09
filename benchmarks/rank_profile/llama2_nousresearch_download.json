@@ -1,0 +1,33 @@
+{
+  "checked_on": "2026-11-09",
+  "repo_id": "NousResearch/Llama-2-7b-hf",
+  "revision": "8efe6c9b93655b934e27bd9981e3ec13e55aee9d",
+  "metadata_source": "Anonymous reads of pinned small-file payloads, SHA-256 and public Hub Git/LFS metadata checked. Large weights not downloaded.",
+  "metadata": [
+    {"filename": "config.json", "bytes": 583, "sha256": "3c66a81e29ce617a74ff2e4055e7fb275b5c9457103864745693fbce59b368a2"},
+    {"filename": "model.safetensors.index.json", "bytes": 26788, "sha256": "217d527037a95cd5cd30384afb425987824373b94cc7206beb48ec0c9499c98f"},
+    {"filename": "tokenizer.model", "bytes": 499723, "sha256": "9e556afd44213b6bd1be2b850ebbbd98f5481437a8021afaf58ee7fb1818d347"},
+    {"filename": "tokenizer.json", "bytes": 1842764, "sha256": "f7b50bcf6d6672eade5e43514d48e9c1e4e63a56aef7b14acdaca94ce93436f7"},
+    {"filename": "tokenizer_config.json", "bytes": 746, "sha256": "37951d5a1e0c6a77f88c61f79972f17e889b62258aadff4c61eacd3fb567fe72"},
+    {"filename": "special_tokens_map.json", "bytes": 435, "sha256": "2ea88203b955648951a454e73a73967ff77ba4e79ae8ceb4400d4ab2cb040777"},
+    {"filename": "LICENSE.txt", "bytes": 7020, "sha256": "8c17c2ebb0ea011be9981cc3922db8ca8fa61e828c5d3f44cb6ae342bf80460b"},
+    {"filename": "USE_POLICY.md", "bytes": 4766, "sha256": "7c23fb36d80141c4ab8cdbb61ee4790102ebd2bf7aeff414453177d4f2110e5d"},
+    {"filename": "README.md", "bytes": 10110, "sha256": "6ee0bd8027e284cfb7a72b90831a426b7403461d6991520cabac4fa96c834663"}
+  ],
+  "weights": [
+    {"filename": "model-00001-of-00002.safetensors", "bytes": 9976578928, "publisher_lfs_sha256": "4ec71fd53e99766de38f24753b30c9e8942630e9e576a1ba27b0ec531e87be41"},
+    {"filename": "model-00002-of-00002.safetensors", "bytes": 3500297344, "publisher_lfs_sha256": "41780b5dac322ac35598737e99208d90bdc632a1ba3389ebedbb46a1d8385a7f"}
+  ],
+  "excluded_files": {
+    "generation_config.json": "Mirror pad_token_id=32000 is outside vocab_size=32000. RankFlow uses request SamplingParams, not this optional generation-default file. Do not silently edit or import these defaults.",
+    "pytorch_model-*.bin": "Avoid downloading a second weight format; these mirror BIN files are not the selected Safetensors payloads."
+  },
+  "equivalence_scope": {
+    "weight_publisher_hashes_match_official": true,
+    "tokenizer_model_lfs_hash_matches_official": true,
+    "index_and_license_git_blob_ids_match_official": true,
+    "all_auxiliary_files_identical_to_official": false,
+    "local_full_weight_checksums_verified": false,
+    "gpu_validated": false
+  }
+}
