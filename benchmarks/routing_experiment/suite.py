@@ -13,6 +13,21 @@ class ExperimentSuite:
     
     # Predefined experiment suites
     SUITES: Dict[str, Dict[str, List[Any]]] = {
+        "dp-cache-residency-validation": {
+            "routing_strategy": ["adapter-aware"],
+            "alpha": [0.1],
+            "num_adapters": [32],
+            "req_rate": [1.0],
+            "duration": [120],
+            "workload_type": ["cache-validation"],
+            "workload_name": ["cache-residency-not-performance"],
+            "gpu_ids": ["2"],
+            "num_workers": [1],
+            "num_token": [4096],
+            "routing_w1": [1.0],
+            "routing_w2": [0.4],
+            "load_metric": ["rwpt_active"],
+        },
         "dp-gpu-fix-validation": {
             # One startup; each phase drains before the next, retaining residency.
             "routing_strategy": ["adapter-aware"],

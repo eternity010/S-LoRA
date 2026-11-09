@@ -69,10 +69,12 @@ class WorkerState:
     prefilling_request_count: int = 0
     prefilling_raw_tokens: int = 0
     prefilling_rwpt_tokens: int = 0
+    # Legacy reports remain readable; new Workers explicitly mark unknown caches.
+    cache_state_valid: bool = True
     
     def has_adapter(self, adapter_dir: str) -> bool:
         """检查是否缓存了指定的 Adapter"""
-        return adapter_dir in self.cached_adapters
+        return self.cache_state_valid and adapter_dir in self.cached_adapters
     
     def update_heartbeat(self) -> None:
         """更新心跳时间戳"""
@@ -83,6 +85,7 @@ class WorkerState:
         return {
             'worker_id': self.worker_id,
             'cached_adapters': list(self.cached_adapters),
+            'cache_state_valid': self.cache_state_valid,
             'queue_length': self.queue_length,
             'gpu_memory_free': self.gpu_memory_free,
             'last_heartbeat': self.last_heartbeat,
@@ -118,6 +121,7 @@ class WorkerState:
         return cls(
             worker_id=data['worker_id'],
             cached_adapters=set(data.get('cached_adapters', [])),
+            cache_state_valid=data.get('cache_state_valid', True) is True,
             queue_length=data.get('queue_length', 0),
             gpu_memory_free=data.get('gpu_memory_free', 0),
             last_heartbeat=data.get('last_heartbeat', time.time()),
@@ -176,6 +180,7 @@ class RoutingStats:
     # Rank-aware statistics
     rank_matched_count: int = 0           # Requests routed to similar-rank Workers
     total_rank_mismatch: float = 0.0      # Sum of all rank mismatches
+    cache_unknowns: int = 0
     
     @property
     def cache_hit_rate(self) -> float:
@@ -187,16 +192,18 @@ class RoutingStats:
         
         Requirements: 7.1
         """
-        if self.total_requests == 0:
+        observed = self.cache_hits + self.cache_misses
+        if observed == 0:
             return 0.0
-        return self.cache_hits / self.total_requests
+        return self.cache_hits / observed
     
     @property
     def cache_miss_rate(self) -> float:
         """计算缓存未命中率"""
-        if self.total_requests == 0:
+        observed = self.cache_hits + self.cache_misses
+        if observed == 0:
             return 0.0
-        return self.cache_misses / self.total_requests
+        return self.cache_misses / observed
     
     @property
     def avg_rank_mismatch(self) -> float:
@@ -212,7 +219,7 @@ class RoutingStats:
             return 0.0
         return self.total_rank_mismatch / self.total_requests
     
-    def record_request(self, worker_id: int, cache_hit: bool, is_cold_start: bool = False) -> None:
+    def record_request(self, worker_id: int, cache_hit: Optional[bool], is_cold_start: bool = False) -> None:
         """
         记录一次路由请求
         
@@ -223,12 +230,14 @@ class RoutingStats:
         """
         self.total_requests += 1
         
-        if cache_hit:
+        if cache_hit is None:
+            self.cache_unknowns += 1
+        elif cache_hit:
             self.cache_hits += 1
         else:
             self.cache_misses += 1
         
-        if is_cold_start:
+        if is_cold_start and cache_hit is not None:
             self.cold_starts += 1
         
         # 更新 Worker 请求计数
@@ -259,6 +268,7 @@ class RoutingStats:
         self.total_requests = 0
         self.cache_hits = 0
         self.cache_misses = 0
+        self.cache_unknowns = 0
         self.cold_starts = 0
         self.hot_adapter_redistributions = 0
         self.worker_request_counts.clear()
@@ -271,6 +281,8 @@ class RoutingStats:
             'total_requests': self.total_requests,
             'cache_hits': self.cache_hits,
             'cache_misses': self.cache_misses,
+            'cache_unknowns': self.cache_unknowns,
+            'cache_observations': self.cache_hits + self.cache_misses,
             'cold_starts': self.cold_starts,
             'hot_adapter_redistributions': self.hot_adapter_redistributions,
             'cache_hit_rate': self.cache_hit_rate,

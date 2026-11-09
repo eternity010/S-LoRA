@@ -169,6 +169,7 @@ class DataParallelRouterManager:
             'worker_request_counts': [0] * self.num_workers,  # 每个 Worker 的请求计数
             'cache_hits': 0,
             'cache_misses': 0,
+            'cache_unknowns': 0,
             'start_time': None,  # 将在 run() 中设置
         }
         
@@ -372,6 +373,9 @@ class DataParallelRouterManager:
             max_protected_per_worker=getattr(self.args, 'max_protected_per_worker', 2),
             preload_callback=self.send_preload_to_worker,
         )
+        if self.worker_state_cache is not None:
+            for worker_id, state in self.worker_state_cache.get_all().items():
+                self.replica_manager.update_worker_state(worker_id, state)
         print(f"[DataParallelRouterManager] ReplicaManager initialized")
 
     def _load_adapter_ranks(self) -> dict:
@@ -523,6 +527,7 @@ class DataParallelRouterManager:
                 'selected': wid == worker_id,
                 'score': score,
                 'has_adapter': has_adapter,
+                'cache_state_valid': state.cache_state_valid,
                 'cache_bonus': cache_bonus,
                 'load_pressure': load_pressure,
                 'queue_length': state.queue_length,
@@ -993,18 +998,20 @@ class DataParallelRouterManager:
         proc.start()
         return proc
     
-    def _observe_worker_cache(self, worker_id: int, adapter_dir: str) -> bool:
+    def _observe_worker_cache(self, worker_id: int, adapter_dir: str) -> Optional[bool]:
         """Observe cache residency without influencing Worker selection."""
         state_cache = getattr(self, 'worker_state_cache', None)
         if not state_cache:
-            return False
+            return None
 
         state = state_cache.get(worker_id)
-        return state.has_adapter(adapter_dir) if state is not None else False
+        if state is None or not state.cache_state_valid:
+            return None
+        return state.has_adapter(adapter_dir)
 
-    def _record_round_robin_cache_observation(self, cache_hit: bool) -> None:
+    def _record_round_robin_cache_observation(self, cache_hit: Optional[bool]) -> None:
         """Record cache residency for a successfully dispatched RR request."""
-        key = 'cache_hits' if cache_hit else 'cache_misses'
+        key = 'cache_unknowns' if cache_hit is None else ('cache_hits' if cache_hit else 'cache_misses')
         self.stats[key] = self.stats.get(key, 0) + 1
 
     def _clear_cached_adapter_observations(self) -> None:
@@ -1237,6 +1244,7 @@ class DataParallelRouterManager:
         self.stats['worker_request_counts'] = [0] * self.num_workers
         self.stats['cache_hits'] = 0
         self.stats['cache_misses'] = 0
+        self.stats['cache_unknowns'] = 0
         self.stats['start_time'] = time.time()
 
         if hasattr(self.router, 'reset_stats'):
@@ -1373,14 +1381,17 @@ class DataParallelRouterManager:
             cache_hit_rate = 0.0
             cache_hits = 0
             cache_misses = 0
+            cache_unknowns = 0
             if self.routing_strategy == 'adapter-aware' and hasattr(self.router, 'get_stats'):
                 router_stats = self.router.get_stats()
                 cache_hit_rate = router_stats.get('cache_hit_rate', 0.0)
                 cache_hits = router_stats.get('cache_hits', 0)
                 cache_misses = router_stats.get('cache_misses', 0)
+                cache_unknowns = router_stats.get('cache_unknowns', 0)
             elif self.routing_strategy == 'round-robin':
                 cache_hits = self.stats.get('cache_hits', 0)
                 cache_misses = self.stats.get('cache_misses', 0)
+                cache_unknowns = self.stats.get('cache_unknowns', 0)
                 observed = cache_hits + cache_misses
                 if observed > 0:
                     cache_hit_rate = cache_hits / observed
@@ -1395,6 +1406,8 @@ class DataParallelRouterManager:
                 'cache_hit_rate': cache_hit_rate,
                 'cache_hits': cache_hits,
                 'cache_misses': cache_misses,
+                'cache_unknowns': cache_unknowns,
+                'cache_observations': cache_hits + cache_misses,
                 'worker_request_counts': {str(i): self.stats['worker_request_counts'][i] for i in range(self.num_workers)},
                 'num_workers': self.num_workers,
                 'gpu_ids': self.gpu_ids,
@@ -1798,6 +1811,7 @@ class DataParallelRouterManager:
                 state = WorkerState(
                     worker_id=worker_id,
                     cached_adapters=set(message.get('cached_adapters', [])),
+                    cache_state_valid=message.get('cache_state_valid', True) is True,
                     queue_length=message.get('queue_length', 0),
                     gpu_memory_free=message.get('gpu_memory_free', 0),
                     last_heartbeat=message.get('timestamp', time.time()),
@@ -1887,6 +1901,10 @@ class DataParallelRouterManager:
                             optimistic_raw_tokens=applied.optimistic_raw_tokens,
                             optimistic_prefill_tokens=applied.optimistic_prefill_tokens,
                             report_seq=state.report_seq, applied_seq=applied.report_seq,
+                            cache_state_valid=state.cache_state_valid,
+                            cached_adapters=sorted(state.cached_adapters),
+                            applied_cache_state_valid=applied.cache_state_valid,
+                            applied_cached_adapters=sorted(applied.cached_adapters),
                             prefilling_request_count=state.prefilling_request_count,
                             prefilling_rwpt_tokens=state.prefilling_rwpt_tokens,
                             applied_prefilling_request_count=applied.prefilling_request_count,

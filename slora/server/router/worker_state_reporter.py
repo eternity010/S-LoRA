@@ -173,6 +173,7 @@ class WorkerStateReporter:
                 return WorkerState(
                     worker_id=self.worker_id,
                     cached_adapters=cached_adapters,
+                    cache_state_valid=state_dict.get('cache_state_valid', True) is True,
                     queue_length=state_dict.get('queue_length', 0),
                     gpu_memory_free=state_dict.get('gpu_memory_free', 0),
                     last_heartbeat=time.time(),
@@ -206,6 +207,7 @@ class WorkerStateReporter:
         return WorkerState(
             worker_id=self.worker_id,
             cached_adapters=set(),
+            cache_state_valid=False,
             queue_length=0,
             gpu_memory_free=0,
             last_heartbeat=time.time(),
@@ -238,6 +240,7 @@ class WorkerStateReporter:
             'type': 'worker_state',
             'worker_id': state.worker_id,
             'cached_adapters': list(state.cached_adapters),
+            'cache_state_valid': state.cache_state_valid,
             'queue_length': state.queue_length,
             'gpu_memory_free': state.gpu_memory_free,
             'timestamp': report_time,

@@ -152,7 +152,7 @@ class AdapterAwareRouter:
         # Worker 状态缓存
         self.worker_states: Dict[int, WorkerState] = {}
         for i in range(num_workers):
-            self.worker_states[i] = WorkerState(worker_id=i)
+            self.worker_states[i] = WorkerState(worker_id=i, cache_state_valid=False)
         
         # Adapter -> Worker 倒排索引
         self.adapter_to_workers: Dict[str, Set[int]] = defaultdict(set)
@@ -381,8 +381,9 @@ class AdapterAwareRouter:
         selected_score = scores[0][1]
         
         # 记录统计
-        cache_hit = self.worker_states[selected_worker_id].has_adapter(adapter_dir)
-        is_cold_start = not any(
+        selected_state = self.worker_states[selected_worker_id]
+        cache_hit = selected_state.has_adapter(adapter_dir) if selected_state.cache_state_valid else None
+        is_cold_start = all(self.worker_states[wid].cache_state_valid for wid in healthy_workers) and not any(
             self.worker_states[wid].has_adapter(adapter_dir) 
             for wid in healthy_workers
         )
@@ -439,7 +440,8 @@ class AdapterAwareRouter:
         self._hot_adapter_rr[adapter_dir] = rr_index + 1
         
         # 记录统计
-        cache_hit = self.worker_states[selected_worker_id].has_adapter(adapter_dir)
+        state = self.worker_states[selected_worker_id]
+        cache_hit = state.has_adapter(adapter_dir) if state.cache_state_valid else None
         self.stats.record_request(selected_worker_id, cache_hit, is_cold_start=False)
         self.stats.record_hot_adapter_redistribution()
         
@@ -458,7 +460,7 @@ class AdapterAwareRouter:
         self._rr_counter += 1
         
         # 记录统计（Round-Robin 模式下无法判断缓存命中）
-        self.stats.record_request(worker_id, cache_hit=False, is_cold_start=False)
+        self.stats.record_request(worker_id, cache_hit=None, is_cold_start=False)
         
         return worker_id
     
@@ -486,7 +488,10 @@ class AdapterAwareRouter:
         old_state = self.worker_states[worker_id]
         
         # 更新倒排索引
-        self._update_adapter_index(worker_id, old_state.cached_adapters, state.cached_adapters)
+        self._update_adapter_index(
+            worker_id, old_state.cached_adapters if old_state.cache_state_valid else set(),
+            state.cached_adapters if state.cache_state_valid else set(),
+        )
         
         # 更新状态
         self.worker_states[worker_id] = state

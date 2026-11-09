@@ -172,7 +172,8 @@ class ExperimentRunner:
             f"tokens{config.num_token}_"
             f"rankbeta{config.profiled_rank_beta}"
             + ('_validation' if getattr(self, 'validation_log', False)
-               or config.workload_type == 'validation' else '')
+               or config.workload_type in ('validation', 'cache-validation') else '')
+            + ('_cache' if config.workload_type == 'cache-validation' else '')
         )
     
     @staticmethod
@@ -328,7 +329,7 @@ class ExperimentRunner:
                     )
                     
                     # Wait for server to finish processing and cool down
-                    if config.workload_type != 'validation':
+                    if config.workload_type not in ('validation', 'cache-validation'):
                         print("  Waiting for server to stabilize (45s)...")
                         time.sleep(45)
                     
@@ -452,13 +453,17 @@ class ExperimentRunner:
         self._log(f"start_server: {config.routing_strategy}, adapters={config.num_adapters}")
         # Store gpu_ids for reference
         self.gpu_ids = config.gpu_ids
-        self._validation_enabled = self.validation_log or config.workload_type == 'validation'
-        if config.workload_type == 'validation':
+        self._validation_enabled = self.validation_log or config.workload_type in ('validation', 'cache-validation')
+        if config.workload_type in ('validation', 'cache-validation'):
             from .gpu_validation import build_validation_phases
             base_model, adapters = self._benchmark_assets(config)
             if not (Path(base_model) / 'config.json').is_file():
                 raise ValueError(f'Base model config not found: {base_model}; set SLORA_MODEL_ROOT')
-            build_validation_phases(config, base_model, adapters)
+            if config.workload_type == 'cache-validation':
+                from .cache_validation import build_cache_plan
+                build_cache_plan(config, adapters, config.num_token)
+            else:
+                build_validation_phases(config, base_model, adapters)
         self._acquire_runtime_lock()
         self._check_gpu_availability(config.gpu_ids)
         
@@ -518,6 +523,7 @@ class ExperimentRunner:
         env = os.environ.copy()
         env.pop("SLORA_ROUTING_DEBUG_FILE", None)
         env.pop("SLORA_VALIDATION_DIR", None)
+        env.pop("SLORA_CACHE_VALIDATION", None)
         self._current_diagnostics_dir = None
         self._current_routing_debug_file = None
         if self.debug or self._validation_enabled:
@@ -529,6 +535,8 @@ class ExperimentRunner:
             self._current_diagnostics_dir = diagnostics_dir
             if self._validation_enabled:
                 env["SLORA_VALIDATION_DIR"] = str(diagnostics_dir)
+            if config.workload_type == 'cache-validation':
+                env['SLORA_CACHE_VALIDATION'] = '1'
 
             if config.routing_strategy == 'adapter-aware':
                 routing_debug_file = diagnostics_dir / "route_decisions.jsonl"
@@ -764,6 +772,9 @@ class ExperimentRunner:
         base_model, adapter_dirs = self._benchmark_assets(config)
         
         # Generate requests
+        if config.workload_type == 'cache-validation':
+            from .cache_validation import run_cache_validation
+            return run_cache_validation(self, config, base_model, adapter_dirs)
         if config.workload_type == "validation":
             from .gpu_validation import run_validation_phases
             return run_validation_phases(self, config, base_model, adapter_dirs)
@@ -1256,16 +1267,21 @@ class ExperimentRunner:
         
         delta_hits = after_hits - before_hits
         delta_misses = after_misses - before_misses
+        after_unknowns = after.get('cache_unknowns', 0)
+        delta_unknowns = after_unknowns - before.get('cache_unknowns', 0)
         
         # Detect server restart for cache stats
-        if delta_hits < 0 or delta_misses < 0 or server_restarted:
+        if delta_hits < 0 or delta_misses < 0 or delta_unknowns < 0 or server_restarted:
             delta_hits = after_hits
             delta_misses = after_misses
+            delta_unknowns = after_unknowns
         
         delta_total = delta_hits + delta_misses
         
         result['cache_hits'] = delta_hits
         result['cache_misses'] = delta_misses
+        result['cache_unknowns'] = delta_unknowns
+        result['cache_observations'] = delta_total
         
         # Recalculate cache_hit_rate for this experiment only
         if delta_total > 0:

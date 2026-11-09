@@ -1,5 +1,9 @@
 # FIX-01 / FIX-02 / FIX-03 / CHECK-01 GPU 验证
 
+CHECK-02 的真实淘汰和缓存集合验收使用另一个独立套件，见
+[CACHE_RESIDENCY_VALIDATION.md](CACHE_RESIDENCY_VALIDATION.md)。本页历史结果
+仍只对应各次运行时实际包含的检查，不将旧 `passed` 追认为缓存淘汰验证。
+
 这是正确性验证，不是性能实验。复用现有 Runner、HTTP 发请求、Worker、
 模型 RPC 和真实内存池。服务器只启动一次，阶段之间等待全部请求完成，
 保留 adapter 驻留状态，不调用缓存重置。

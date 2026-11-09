@@ -445,6 +445,8 @@ class TestStatistics:
         router = AdapterAwareRouter(num_workers=2)
         adapter_dir = "/path/to/adapter_a"
         
+        for wid in range(2):
+            router.update_worker_state(wid, WorkerState(worker_id=wid))
         # 没有 Worker 缓存该 adapter
         router.select_worker(adapter_dir)
         
@@ -458,6 +460,8 @@ class TestStatistics:
         router = AdapterAwareRouter(num_workers=2)
         adapter_dir = "/path/to/new_adapter"
         
+        for wid in range(2):
+            router.update_worker_state(wid, WorkerState(worker_id=wid))
         # 没有 Worker 缓存该 adapter（冷启动）
         router.select_worker(adapter_dir)
         
@@ -604,6 +608,8 @@ class TestColdStart:
         """测试冷启动被记录到统计"""
         router = AdapterAwareRouter(num_workers=2)
         
+        for wid in range(2):
+            router.update_worker_state(wid, WorkerState(worker_id=wid))
         # 发送一个冷启动请求
         router.select_worker("/new/adapter")
         

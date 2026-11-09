@@ -212,8 +212,15 @@ class GPUWorker:
         
         Requirements: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 2.4
         """
-        # 获取已缓存的 adapters
-        cached_adapters = set(self.adapter_cache.keys()) if self.adapter_cache else set()
+        if getattr(self.args, 'no_lora', False):
+            cached_adapters, cache_state_valid = set(), True
+        elif self._uses_verified_cache_snapshot():
+            snapshot = getattr(self, 'resident_adapter_cells', None)
+            cache_state_valid = snapshot is not None
+            cached_adapters = set(snapshot) if cache_state_valid else set()
+        else:
+            # BMM and no-pool backends retain their legacy cache directory.
+            cached_adapters, cache_state_valid = set(self.adapter_cache), True
         
         # 获取队列长度
         waiting_request_count = 0
@@ -321,6 +328,7 @@ class GPUWorker:
             'routing_epoch': getattr(self, '_routing_epoch', None),
             'ack_dispatch_seq': getattr(self, '_ack_dispatch_seq', 0),
             'cached_adapters': cached_adapters,
+            'cache_state_valid': cache_state_valid,
             'queue_length': queue_length,
             'gpu_memory_free': gpu_memory_free,
             'avg_rank': avg_rank,
@@ -408,6 +416,9 @@ class GPUWorker:
         if self.state_reporter:
             await self.state_reporter.report_if_due()
         await asyncio.sleep(0)
+
+    def _uses_verified_cache_snapshot(self) -> bool:
+        return not any(getattr(self.args, flag, False) for flag in ('bmm', 'no_mem_pool'))
     
     async def _update_actual_adapter_usage(self) -> bool:
         """
@@ -431,6 +442,7 @@ class GPUWorker:
             self.actual_adapter_memory_usage = 0
             self.actual_adapter_size = 0
             self.resident_adapter_cells = {}
+            self.adapter_cache.clear()
             self._adapter_memory_retry_at = 0.0
             return True
         
@@ -457,16 +469,20 @@ class GPUWorker:
                     return False
                 snapshot = dict(snapshot)
                 if (len(snapshot) != len(adapter_cells_list)
-                        or any(not isinstance(cells, int) or cells < 0
+                        or any(type(cells) is not int or cells < 0
                                for cells in snapshot.values())
+                        or any(not isinstance(adapter, str) or not adapter for adapter in snapshot)
                         or sum(snapshot.values()) != self.actual_adapter_memory_usage):
                     raise ValueError("Adapter residency snapshot does not match cell usage")
                 # Publish names and usage together, without an intervening await.
                 self.resident_adapter_cells = snapshot
+                if self._uses_verified_cache_snapshot():
+                    self.adapter_cache = dict.fromkeys(snapshot, True)
                 self._adapter_memory_retry_at = 0.0
                 self._write_validation_event(
                     'residency', resident_adapter_cells=snapshot,
                     resident_cells=self.actual_adapter_memory_usage,
+                    cached_adapters=sorted(self.adapter_cache),
                 )
                 
                 print(f"[Worker {self.worker_id}] Updated actual adapter usage: {self.actual_adapter_memory_usage} cells")
@@ -506,13 +522,17 @@ class GPUWorker:
             'prefilling': self.prefilling_batch.reqs if self.prefilling_batch else [],
             'active': self.current_batch.reqs if self.current_batch else [],
         }
+        state = self._get_state_for_reporter()
         self._write_validation_event(
             'lifecycle', stage=stage,
             routing_epoch=getattr(self, '_routing_epoch', None),
             ack_dispatch_seq=getattr(self, '_ack_dispatch_seq', 0),
             requests={name: [self._validation_request(req) for req in reqs]
                       for name, reqs in groups.items()},
-            reported={key: value for key, value in self._get_state_for_reporter().items()
+            cache_state_valid=state['cache_state_valid'],
+            cached_adapters=sorted(state['cached_adapters']),
+            resident_adapter_cells=getattr(self, 'resident_adapter_cells', None),
+            reported={key: value for key, value in state.items()
                       if key in ('queue_length', 'pending_raw_tokens', 'pending_prefill_tokens',
                                  'prefilling_raw_tokens', 'prefilling_rwpt_tokens',
                                  'current_batch_prompt_tokens', 'active_rwpt_tokens')},
@@ -615,8 +635,9 @@ class GPUWorker:
                   f"{[d.split('/')[-1] for d in list(adapter_dirs)[:5]]}")
             
             # 更新 adapter_cache（用于状态上报）
-            for adapter_dir in adapter_dirs:
-                self.adapter_cache[adapter_dir] = True
+            if not self._uses_verified_cache_snapshot():
+                for adapter_dir in adapter_dirs:
+                    self.adapter_cache[adapter_dir] = True
             
             # 触发状态上报（Adapter 加载事件）
             if self.state_reporter:
@@ -712,10 +733,15 @@ class GPUWorker:
             else:
                 print(f"[Worker {self.worker_id}] Failed to preload adapter {adapter_dir}: {error}")
 
+            if self.state_reporter:
+                await self.state_reporter.report_now()
+
             return {"success": success, "error": error, "worker_id": self.worker_id}
 
         except Exception as e:
             print(f"[Worker {self.worker_id}] Exception preloading adapter {adapter_dir}: {e}")
+            if self.state_reporter:
+                await self.state_reporter.report_now()
             return {"success": False, "error": str(e), "worker_id": self.worker_id}
 
     def _setup_zmq(self, request_port: int, response_port: int) -> None:
@@ -1723,8 +1749,9 @@ class GPUWorker:
                             if evict_result and evict_result.get('evicted'):
                                 # 从 adapter_cache 中移除被淘汰的 adapter
                                 evicted_adapters = evict_result.get('evicted_adapters', [])
-                                for evicted_dir in evicted_adapters:
-                                    self.adapter_cache.pop(evicted_dir, None)
+                                if not self._uses_verified_cache_snapshot():
+                                    for evicted_dir in evicted_adapters:
+                                        self.adapter_cache.pop(evicted_dir, None)
                                 if self.state_reporter:
                                     await self.state_reporter.report_now()
                 except Exception as e:
@@ -1748,8 +1775,9 @@ class GPUWorker:
                         if evict_result and evict_result.get('evicted'):
                             # 从 adapter_cache 中移除被淘汰的 adapter
                             evicted_adapters = evict_result.get('evicted_adapters', [])
-                            for evicted_dir in evicted_adapters:
-                                self.adapter_cache.pop(evicted_dir, None)
+                            if not self._uses_verified_cache_snapshot():
+                                for evicted_dir in evicted_adapters:
+                                    self.adapter_cache.pop(evicted_dir, None)
                             if self.state_reporter:
                                 await self.state_reporter.report_now()
                     except Exception as e:
@@ -1933,6 +1961,11 @@ class GPUWorker:
                     sys.stdout.flush()
                     last_heartbeat_time = now
                 
+                if (os.environ.get('SLORA_CACHE_VALIDATION') == '1'
+                        and self._validation_log is not None):
+                    from slora.server.router.cache_validation import process_cache_command
+                    await process_cache_command(self)
+
                 # 处理请求批次
                 responses = await self._process_requests()
                 

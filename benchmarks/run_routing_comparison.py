@@ -378,7 +378,7 @@ def main():
     # Default: run experiments, then analyze and generate charts
     try:
         start_ts = run_experiments(args)
-        if all(config.workload_type == 'validation'
+        if all(config.workload_type in ('validation', 'cache-validation')
                for config in ExperimentRunner.resolve_suite_configs(args.suite, args.gpu_ids, args.num_workers)):
             print('GPU correctness validation finished; excluded from performance analysis.')
             return

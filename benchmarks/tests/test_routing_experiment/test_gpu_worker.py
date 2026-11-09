@@ -188,6 +188,7 @@ def test_reporter_state_uses_profiled_rank_cost_for_waiting_active_and_top_k():
     )
 
     worker = GPUWorker.__new__(GPUWorker)
+    worker.args = SimpleNamespace(no_lora=False)
     worker.worker_id = 0
     worker.req_queue = SimpleNamespace(waiting_req_list=[waiting])
     worker.current_batch = SimpleNamespace(reqs=[active])

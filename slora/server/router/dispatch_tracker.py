@@ -21,7 +21,8 @@ class DispatchTracker:
         self.issued = [0] * num_workers
         self.pending = {wid: {} for wid in range(num_workers)}
         self.reported = {
-            wid: WorkerState(worker_id=wid, routing_epoch=epoch, ack_dispatch_seq=0)
+            wid: WorkerState(worker_id=wid, routing_epoch=epoch, ack_dispatch_seq=0,
+                             cache_state_valid=False)
             for wid in range(num_workers)
         }
 

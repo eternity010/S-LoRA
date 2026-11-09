@@ -84,6 +84,7 @@ class ReplicaManager:
         # --- 状态字典 ---
         # adapter → 缓存该 adapter 的 worker_id 集合
         self.replica_map: Dict[str, Set[int]] = {}
+        self._cache_state_valid = {i: True for i in range(num_workers)}
         # adapter → 上次复制时间戳
         self.last_replication_time: Dict[str, float] = {}
         # worker_id → EMA(RWPT / Capacity)
@@ -148,6 +149,7 @@ class ReplicaManager:
         old_ema = self.ema_rwpt.get(worker_id, 0.0)
         new_ema = self.ema_alpha * current_ratio + (1.0 - self.ema_alpha) * old_ema
         self.ema_rwpt[worker_id] = new_ema
+        self._cache_state_valid[worker_id] = state.cache_state_valid
 
         # 2. 更新 replica_map（基于 cached_adapters）
         #    先从所有 adapter 的集合中移除该 worker，再重新添加
@@ -156,7 +158,7 @@ class ReplicaManager:
             if not workers:
                 del self.replica_map[adapter]
 
-        for adapter in state.cached_adapters:
+        for adapter in state.cached_adapters if state.cache_state_valid else ():
             if adapter not in self.replica_map:
                 self.replica_map[adapter] = set()
             self.replica_map[adapter].add(worker_id)
@@ -339,6 +341,8 @@ class ReplicaManager:
         best_ema = float("inf")
 
         for worker_id in range(self.num_workers):
+            if not self._cache_state_valid[worker_id]:
+                continue
             # 条件 1：未缓存该 adapter
             if worker_id in cached_workers:
                 continue
@@ -375,6 +379,9 @@ class ReplicaManager:
 
         Requirements: 7.1, 7.2, 7.3, 7.4, 6.4
         """
+        # Unknown directories cannot establish replica counts or absent targets.
+        if not all(self._cache_state_valid.values()):
+            return None
         congested = self._detect_congested_workers()
         if not congested:
             return None

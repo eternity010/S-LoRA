@@ -60,7 +60,7 @@ class WorkerStateCache:
         # 初始化所有 Worker 状态
         self._states: Dict[int, WorkerState] = {}
         for i in range(num_workers):
-            self._states[i] = WorkerState(worker_id=i)
+            self._states[i] = WorkerState(worker_id=i, cache_state_valid=False)
         
         # 线程安全锁
         self._lock = Lock()
@@ -123,6 +123,7 @@ class WorkerStateCache:
             state = WorkerState(
                 worker_id=worker_id,
                 cached_adapters=set(message.get('cached_adapters', [])),
+                cache_state_valid=message.get('cache_state_valid', True) is True,
                 queue_length=message.get('queue_length', 0),
                 gpu_memory_free=message.get('gpu_memory_free', 0),
                 last_heartbeat=message.get('timestamp', time.time()),
@@ -261,7 +262,7 @@ class WorkerStateCache:
         with self._lock:
             return {
                 wid for wid, state in self._states.items()
-                if adapter_dir in state.cached_adapters
+                if state.has_adapter(adapter_dir)
             }
     
     def reset(self) -> None:
@@ -280,7 +281,8 @@ class WorkerStateCache:
         """
         with self._lock:
             healthy_count = sum(1 for s in self._states.values() if s.is_healthy)
-            total_adapters = sum(len(s.cached_adapters) for s in self._states.values())
+            total_adapters = sum(len(s.cached_adapters) for s in self._states.values()
+                                 if s.cache_state_valid)
             total_queue = sum(s.queue_length for s in self._states.values())
             
             return {
