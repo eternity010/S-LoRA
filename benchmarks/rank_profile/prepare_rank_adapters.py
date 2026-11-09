@@ -31,6 +31,8 @@ def parse_args() -> argparse.Namespace:
 
 
 def slice_state_dict(state_dict: dict, rank: int, source_rank: int) -> dict:
+    if not 0 < rank <= source_rank:
+        raise ValueError(f'Cannot expand rank {source_rank} to {rank}; use a native higher-rank source')
     sliced = {}
     for name, tensor in state_dict.items():
         if name.endswith("lora_A.weight"):
@@ -50,7 +52,9 @@ def main() -> None:
     args = parse_args()
     source = args.source_adapter.resolve()
     config_path = source / "adapter_config.json"
-    weights_path = source / "adapter_model.bin"
+    weights_path = source / "adapter_model.safetensors"
+    if not weights_path.is_file():
+        weights_path = source / "adapter_model.bin"
     with config_path.open() as handle:
         source_config = json.load(handle)
 
@@ -67,7 +71,8 @@ def main() -> None:
             if target.is_symlink() and target.resolve() == source and rank == source_rank:
                 print(f"Reusing {target} -> {source}")
                 continue
-            if target.is_dir() and (target / "adapter_model.bin").exists():
+            if target.is_dir() and any((target / name).exists() for name in (
+                    'adapter_model.bin', 'adapter_model.safetensors')):
                 with (target / "adapter_config.json").open() as handle:
                     existing = json.load(handle)
                 if int(existing["r"]) == rank:
@@ -81,7 +86,11 @@ def main() -> None:
             continue
 
         if state_dict is None:
-            state_dict = torch.load(weights_path, map_location="cpu")
+            if weights_path.suffix == '.safetensors':
+                from safetensors.torch import load_file
+                state_dict = load_file(str(weights_path), device='cpu')
+            else:
+                state_dict = torch.load(weights_path, map_location="cpu", weights_only=True)
         target.mkdir()
         config = dict(source_config)
         config["r"] = rank

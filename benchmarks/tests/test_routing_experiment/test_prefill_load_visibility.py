@@ -92,7 +92,7 @@ def worker_factory(monkeypatch):
             worker.req_queue.append(req)
         worker.current_batch = current
         worker.prefilling_batch = None
-        worker.lora_ranks = {"/adapters/rank16": 16, "/adapters/rank64": 64}
+        worker.lora_ranks = {f"/adapters/rank{rank}": rank for rank in (16, 64, 128)}
         worker.actual_adapter_memory_usage = 0
         worker.resident_adapter_cells = {}
         worker._adapter_memory_lock = None
@@ -234,18 +234,22 @@ def test_load_is_conserved_from_waiting_through_execution(worker_factory):
     assert visible_load(worker._get_state_for_reporter()) == (0, 0, 0)
 
 
-def test_existing_and_new_batches_are_counted_once_across_merge(worker_factory):
-    current = Batch("old-batch", [make_req("old", rank=64)])
-    worker, snapshots = worker_factory([make_req("new")], current)
+@pytest.mark.parametrize('old_rank,new_rank,old_rwpt,new_rwpt', [
+    (64, 16, 154, 113), (128, 16, 208, 113), (64, 128, 154, 208),
+])
+def test_existing_and_new_batches_are_counted_once_across_merge(
+        worker_factory, old_rank, new_rank, old_rwpt, new_rwpt):
+    current = Batch("old-batch", [make_req("old", rank=old_rank)])
+    worker, snapshots = worker_factory([make_req("new", rank=new_rank)], current)
 
     asyncio.run(worker._process_requests())
 
     for stage in ("load", "init", "prefill", "merge", "decode"):
         state = snapshots[stage][0]
-        assert visible_load(state) == (2, 200, 267)
+        assert visible_load(state) == (2, 200, old_rwpt + new_rwpt)
         assert state["prefilling_request_count"] == (0 if stage == "decode" else 1)
     assert worker.prefilling_batch is None
-    assert visible_load(worker._get_state_for_reporter()) == (1, 100, 154)
+    assert visible_load(worker._get_state_for_reporter()) == (1, 100, old_rwpt)
 
 
 def test_partial_prefill_completion_excludes_finished_requests(worker_factory):
@@ -271,13 +275,14 @@ def test_single_token_completion_clears_prefill_load(worker_factory):
     assert visible_load(worker._get_state_for_reporter()) == (0, 0, 0)
 
 
-def test_waiting_requests_remain_separate_during_prefill(worker_factory):
-    worker, snapshots = worker_factory([make_req("admitted"), make_req("waiting", rank=64)])
+@pytest.mark.parametrize('rank,waiting_rwpt', [(64, 154), (128, 208)])
+def test_waiting_requests_remain_separate_during_prefill(worker_factory, rank, waiting_rwpt):
+    worker, snapshots = worker_factory([make_req("admitted"), make_req("waiting", rank=rank)])
     worker.req_queue.batch_max_tokens = 100
     asyncio.run(worker._process_requests())
     state = snapshots["prefill"][0]
-    assert visible_load(state) == (2, 200, 267)
-    assert state["pending_prefill_tokens"] == 154
+    assert visible_load(state) == (2, 200, 113 + waiting_rwpt)
+    assert state["pending_prefill_tokens"] == waiting_rwpt
     assert state["prefilling_rwpt_tokens"] == 113
     assert state["waiting_request_count"] == state["prefilling_request_count"] == 1
 

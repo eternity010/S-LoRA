@@ -10,7 +10,9 @@ from slora.server.router.rwpt import rank_weighted_prompt_tokens
     [
         (1000, 0, 1000),
         (1000, 16, 1135),
+        (1000, 32, 1270),
         (1000, 64, 1540),
+        (1000, 128, 2081),
     ],
 )
 def test_rank_weighted_prompt_tokens(prompt_len, rank, expected):

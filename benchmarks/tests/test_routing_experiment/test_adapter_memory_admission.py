@@ -18,7 +18,7 @@ from slora.server.router.req_queue import ReqQueue
 from slora.server.sampling_params import SamplingParams
 
 
-RANKS = {"a": 16, "b": 64, "c": 32, None: 0}
+RANKS = {"a": 16, "b": 64, "c": 32, "d": 128, None: 0}
 
 
 def request(adapter="a", name="new", length=100, output=100):
@@ -35,6 +35,9 @@ def request(adapter="a", name="new", length=100, output=100):
     ({"a": 64}, ["a"], ["b", "b", "c"], 384),
     ({}, [], ["b", "b"], 256),
     ({}, ["a"], ["a", "b"], 320),
+    ({}, [], ["d", "d"], 512),
+    ({"d": 512}, ["d"], ["d"], 0),
+    ({"d": 512}, [], ["a", "b", "c"], 448),
     ({}, [], [None], 0),
 ])
 def test_resident_and_new_adapters_are_each_counted_once(
@@ -74,6 +77,19 @@ def test_idle_cached_adapters_still_consume_capacity():
         None, RANKS, resident_adapter_cells={"a": 64, "b": 256},
     ) is None
     assert queue.actual_total_adapter_size == 320
+    assert queue.adapter_size == 0
+
+
+@pytest.mark.parametrize('capacity,admitted', [(910, False), (911, True)])
+def test_rank128_512_cells_preserve_strict_kv_admission_boundary(capacity, admitted):
+    old = request('d', 'old')
+    old.output_ids = [42]
+    queue = ReqQueue(capacity, 3072, 64)
+    queue.append(request('d'))
+    batch = queue.generate_new_batch(Batch('old', [old]), RANKS,
+                                      resident_adapter_cells={'d': 512})
+    assert (batch is not None) is admitted
+    assert queue.actual_total_adapter_size == 512
     assert queue.adapter_size == 0
 
 
