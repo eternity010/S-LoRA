@@ -81,12 +81,24 @@ def load_jsonl_trace_requests(trace_file, base_model, adapter_dirs):
                     f"for {len(adapter_dirs)} adapters"
                 )
 
+            recipe = row.get('prompt_recipe')
+            if recipe is None:
+                prompt = dummy_prompt(int(row['input_len']))
+            else:
+                if __package__:
+                    from .workload_v2.common import PROMPT_RECIPE, render_prompt
+                else:
+                    from workload_v2.common import PROMPT_RECIPE, render_prompt
+                if recipe != PROMPT_RECIPE:
+                    raise ValueError(f'{trace_file}:{line_no} unsupported prompt_recipe: {recipe}')
+                prompt = render_prompt(int(row['input_len']))
+
             requests.append(
                 Request(
                     req_id=int(row["req_id"]),
                     model_dir=base_model,
                     adapter_dir=adapter_dirs[adapter_id][1],
-                    prompt=dummy_prompt(int(row["input_len"])),
+                    prompt=prompt,
                     prompt_len=int(row["input_len"]),
                     output_len=int(row["output_len"]),
                     req_time=float(row["req_time"]),
