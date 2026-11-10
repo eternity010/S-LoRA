@@ -62,7 +62,7 @@ CHECK-01 的原始/合成快照。未知缓存不改变 `is_healthy`，也不阻
 
 测试隐藏所有 GPU，并 mock Worker GPU 初始化和 CUDA 可用性；不加载模型。
 
-## GPU 验证仍待完成
+## GPU 验证准备
 
 Worker 生命周期诊断已记录缓存有效性、目录和驻留映射；Router 诊断记录
 收到及合成后的有效性/目录，便于比较上报链路。旧诊断文件和 summary 不修改。
@@ -84,3 +84,19 @@ CPU 故障注入验证。
 
 没有测量真实 trace 中旧误报的频率，也不预先承诺性能收益。缓存命中率减少
 可能来自去除假命中；新旧性能对照需要相同硬件、版本与缓存初始协议。
+
+## L40 单 Worker GPU 验收（2026-11-09）
+
+用户已执行专门套件的 `l40_check02_cache_validation/run2`，GPU 0、原
+LLaMA-7B、rank-16/64、4096-cell 池。诊断目录标识
+`server_20261109_214712_361106`，16 份关键源码哈希与 `b1d6c77` 一致。
+
+summary 与独立离线重分析均 passed，20 个排空快照的后端、Worker 目录及
+Router 已应用目录比较通过，errors 和 missing_coverage 均为空。普通加载
+确实淘汰 3 个 rank-64 并装入 rank-16，容量由 3840 降为 3136 cells，释放/
+分配差额为 704 cells。请求实际被淘汰对象的第一次观察为 miss/bonus 0，重载后
+第二次为 hit/bonus 1，2/2 请求各返回 16 tokens，最后三方均确认空缓存。
+
+因此 CHECK-02 在此单 Worker 默认池化验证范围内完成验收。没有修改原始
+证据或再次启动 GPU 服务器，仍不能推广为多 Worker 性能收益或所有后端正确。
+performance_result=false，诊断吞吐/延迟不用于论文性能图。
