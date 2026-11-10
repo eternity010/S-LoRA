@@ -37,7 +37,8 @@ class ExperimentRunner:
                  debug: bool = False,
                  gpu_ids: Optional[str] = None,
                  num_workers: Optional[int] = None,
-                 validation_log: bool = False):
+                 validation_log: bool = False,
+                 allow_shared_gpu: bool = False):
         """
         Initialize experiment runner.
         
@@ -49,6 +50,7 @@ class ExperimentRunner:
             model_dir: Path to base model (optional)
             adapter_dir: Path to adapter directory (optional)
             debug: Enable debug logging to file
+            allow_shared_gpu: Permit other GPU compute processes; does not bypass the runtime lock
         """
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -61,6 +63,8 @@ class ExperimentRunner:
         self.gpu_ids_override = gpu_ids
         self.num_workers_override = num_workers
         self.validation_log = validation_log
+        self.allow_shared_gpu = allow_shared_gpu
+        self._gpu_preflight = None
         self._validation_enabled = validation_log
         self._server_pgid = None
         self._runtime_lock = None
@@ -172,8 +176,11 @@ class ExperimentRunner:
             f"tokens{config.num_token}_"
             f"rankbeta{config.profiled_rank_beta}"
             + ('_validation' if getattr(self, 'validation_log', False)
-               or config.workload_type in ('validation', 'cache-validation') else '')
+               or config.workload_type in ('validation', 'cache-validation', 'inference-smoke', 'inference-multi-smoke') else '')
             + ('_cache' if config.workload_type == 'cache-validation' else '')
+            + ('_smoke' if config.workload_type == 'inference-smoke' else '')
+            + ('_multi_smoke' if config.workload_type == 'inference-multi-smoke' else '')
+            + ('_shared_gpu' if config.allow_shared_gpu else '')
         )
     
     @staticmethod
@@ -194,12 +201,16 @@ class ExperimentRunner:
             f"_lm{config.load_metric}"
             f"_repl{int(config.enable_replication)}"
             f"_gpus{config.gpu_ids}_workers{config.num_workers}_tokens{config.num_token}"
+            + ('_shared_gpu' if config.allow_shared_gpu else '')
         )
 
     @staticmethod
-    def resolve_suite_configs(suite_name: str, gpu_ids=None, num_workers=None) -> list:
+    def resolve_suite_configs(suite_name: str, gpu_ids=None, num_workers=None,
+                              allow_shared_gpu=False) -> list:
         configs = list(ExperimentSuite.get_configs(suite_name))
         overrides = {}
+        if allow_shared_gpu:
+            overrides['allow_shared_gpu'] = True
         if gpu_ids is not None:
             ids = [gpu.strip() for gpu in gpu_ids.split(',')]
             overrides['gpu_ids'] = ','.join(ids)
@@ -250,6 +261,7 @@ class ExperimentRunner:
         self._log(f"run_suite: {suite_name}, resume={resume}")
         configs = self.resolve_suite_configs(
             suite_name, self.gpu_ids_override, self.num_workers_override,
+            allow_shared_gpu=self.allow_shared_gpu,
         )
         total = len(configs)
         
@@ -329,7 +341,7 @@ class ExperimentRunner:
                     )
                     
                     # Wait for server to finish processing and cool down
-                    if config.workload_type not in ('validation', 'cache-validation'):
+                    if config.workload_type not in ('validation', 'cache-validation', 'inference-smoke', 'inference-multi-smoke'):
                         print("  Waiting for server to stabilize (45s)...")
                         time.sleep(45)
                     
@@ -453,19 +465,25 @@ class ExperimentRunner:
         self._log(f"start_server: {config.routing_strategy}, adapters={config.num_adapters}")
         # Store gpu_ids for reference
         self.gpu_ids = config.gpu_ids
-        self._validation_enabled = self.validation_log or config.workload_type in ('validation', 'cache-validation')
-        if config.workload_type in ('validation', 'cache-validation'):
+        self._validation_enabled = self.validation_log or config.workload_type in ('validation', 'cache-validation', 'inference-smoke', 'inference-multi-smoke')
+        if config.workload_type in ('validation', 'cache-validation', 'inference-smoke', 'inference-multi-smoke'):
             from .gpu_validation import build_validation_phases
             base_model, adapters = self._benchmark_assets(config)
             if not (Path(base_model) / 'config.json').is_file():
                 raise ValueError(f'Base model config not found: {base_model}; set SLORA_MODEL_ROOT')
-            if config.workload_type == 'cache-validation':
+            if config.workload_type in ('inference-smoke', 'inference-multi-smoke'):
+                from .inference_smoke import build_smoke_plan
+                self._inference_smoke_plan = build_smoke_plan(config, base_model, adapters)
+            elif config.workload_type == 'cache-validation':
                 from .cache_validation import build_cache_plan
                 build_cache_plan(config, adapters, config.num_token)
             else:
                 build_validation_phases(config, base_model, adapters)
         self._acquire_runtime_lock()
-        self._check_gpu_availability(config.gpu_ids)
+        if config.allow_shared_gpu:
+            self._gpu_preflight = self._check_gpu_availability(config.gpu_ids, allow_shared_gpu=True)
+        else:
+            self._gpu_preflight = self._check_gpu_availability(config.gpu_ids)
         
         # Clean up any existing S-LoRA processes (safe, won't kill other programs)
         print("     Cleaning up residual processes owned by this runner...")
@@ -500,6 +518,8 @@ class ExperimentRunner:
         target_dir = self._suite_output_dir or self.output_dir
         log_dir = target_dir / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
+        preflight_file = log_dir / f"gpu_preflight_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.json"
+        preflight_file.write_text(json.dumps(self._gpu_preflight, indent=2))
         
         # Log file based on SERVER configuration (not experiment config)
         # This way, multiple experiments with same server config share one log
@@ -587,7 +607,7 @@ class ExperimentRunner:
         self._runtime_lock = handle
 
     @staticmethod
-    def _check_gpu_availability(gpu_ids: str) -> None:
+    def _check_gpu_availability(gpu_ids: str, allow_shared_gpu: bool = False) -> dict:
         devices = subprocess.run(
             ['nvidia-smi', '--query-gpu=index,uuid', '--format=csv,noheader,nounits'],
             capture_output=True, text=True, check=True,
@@ -609,10 +629,19 @@ class ExperimentRunner:
                 continue
             pid, gpu_uuid = [part.strip() for part in line.split(',')]
             if ids_by_uuid.get(gpu_uuid) in selected:
-                occupied.append(f'GPU {ids_by_uuid[gpu_uuid]}: PID {pid}')
-        if occupied:
-            raise RuntimeError('Selected GPUs are occupied: ' + '; '.join(occupied)
+                occupied.append(dict(gpu_id=ids_by_uuid[gpu_uuid], pid=int(pid)))
+        description = '; '.join(f'GPU {item["gpu_id"]}: PID {item["pid"]}' for item in occupied)
+        if occupied and not allow_shared_gpu:
+            raise RuntimeError('Selected GPUs are occupied: ' + description
                                + '. No process was killed.')
+        if allow_shared_gpu:
+            print('     WARNING: GPU sharing explicitly allowed; memory and compute are not isolated.')
+            print('     Other workloads can cause OOM/timeouts and invalidate performance comparisons.')
+            if occupied:
+                print(f'     Existing GPU processes (untouched): {description}')
+        return dict(allow_shared_gpu=allow_shared_gpu, selected_gpu_ids=sorted(selected, key=int),
+                    observed_occupants=occupied, checked_at=time.time(),
+                    note='Startup snapshot only; does not reserve memory or monitor later GPU users')
 
     def _cleanup_runtime_state_files(self) -> None:
         """Remove stale runtime files shared through /tmp between experiment runs."""
@@ -772,6 +801,9 @@ class ExperimentRunner:
         base_model, adapter_dirs = self._benchmark_assets(config)
         
         # Generate requests
+        if config.workload_type in ('inference-smoke', 'inference-multi-smoke'):
+            from .inference_smoke import run_inference_smoke
+            return run_inference_smoke(self, config, base_model, adapter_dirs)
         if config.workload_type == 'cache-validation':
             from .cache_validation import run_cache_validation
             return run_cache_validation(self, config, base_model, adapter_dirs)

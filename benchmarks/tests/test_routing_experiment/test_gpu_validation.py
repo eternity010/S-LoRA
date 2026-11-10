@@ -63,10 +63,12 @@ def test_cli_forwards_explicit_environment_overrides(monkeypatch):
         output_dir='unused', model_setting='Real', host='localhost', port=38000,
         benchmarks_dir='.', model_dir=None, adapter_dir=None, debug=False,
         gpu_ids='0,1', num_workers=2, validation_log=True, suite='dp-gpu-fix-validation', resume=False,
+        allow_shared_gpu=True,
     ))
     assert factory.call_args.kwargs['gpu_ids'] == '0,1'
     assert factory.call_args.kwargs['num_workers'] == 2
     assert factory.call_args.kwargs['validation_log'] is True
+    assert factory.call_args.kwargs['allow_shared_gpu'] is True
 
 
 def test_cleanup_never_scans_or_signals_without_owned_group(runner, monkeypatch):
@@ -117,7 +119,82 @@ def test_gpu_preflight_refuses_occupied_selected_devices(monkeypatch, selected, 
         ExperimentRunner._check_gpu_availability(selected)
 
 
+def test_shared_gpu_preflight_allows_occupants_without_signaling(monkeypatch, capsys):
+    outputs = iter(['0, GPU-a\n1, GPU-b\n2, GPU-c\n', '99, GPU-c\n88, GPU-b\n'])
+    monkeypatch.setattr(subprocess, 'run', lambda *_args, **_kwargs: SimpleNamespace(stdout=next(outputs)))
+    monkeypatch.setattr(os, 'kill', Mock(side_effect=AssertionError('foreign kill')))
+    monkeypatch.setattr(os, 'killpg', Mock(side_effect=AssertionError('foreign killpg')))
+    snapshot = ExperimentRunner._check_gpu_availability('0,2', allow_shared_gpu=True)
+    assert snapshot['allow_shared_gpu'] is True
+    assert snapshot['observed_occupants'] == [dict(gpu_id='2', pid=99)]
+    assert 'not isolated' in capsys.readouterr().out
+
+
+def test_shared_gpu_still_rejects_unknown_gpu_ids(monkeypatch):
+    run = Mock(return_value=SimpleNamespace(stdout='0, GPU-a\n'))
+    monkeypatch.setattr(subprocess, 'run', run)
+    with pytest.raises(RuntimeError, match='Unknown GPU IDs'):
+        ExperimentRunner._check_gpu_availability('9', allow_shared_gpu=True)
+    assert run.call_count == 1
+
+
+def test_shared_gpu_cli_dry_run_is_explicit_and_does_not_start_runner(monkeypatch, tmp_path, capsys):
+    output = tmp_path / 'absent'
+    monkeypatch.setattr(sys, 'argv', ['run_routing_comparison.py', '--suite', 'dp-llama2-multiworker-smoke',
+                                    '--gpu-ids', '0,1', '--allow-shared-gpu', '--dry-run',
+                                    '--output-dir', str(output)])
+    monkeypatch.setattr(ExperimentRunner, '__init__', Mock(side_effect=AssertionError('GPU startup')))
+    cli.main()
+    assert json.loads(capsys.readouterr().out)[0]['allow_shared_gpu'] is True
+    assert not output.exists()
+
+
+def test_shared_gpu_config_is_persisted_and_has_distinct_identity(runner):
+    normal = ExperimentRunner.resolve_suite_configs('dp-llama2-multiworker-smoke')[0]
+    shared = ExperimentRunner.resolve_suite_configs('dp-llama2-multiworker-smoke', allow_shared_gpu=True)[0]
+    assert not normal.allow_shared_gpu and shared.allow_shared_gpu
+    assert '--allow-shared-gpu' not in shared.to_server_args()
+    assert ExperimentRunner._make_config_id(normal) != ExperimentRunner._make_config_id(shared)
+    assert runner._get_server_config_key(normal) != runner._get_server_config_key(shared)
+    runner._save_result(shared, SimpleNamespace(to_dict=lambda: {}))
+    record = json.loads((runner.output_dir / 'results.jsonl').read_text())
+    assert record['config']['allow_shared_gpu'] is True
+
+
+@pytest.mark.parametrize('shared', [False, True])
+def test_start_server_forwards_sharing_policy_and_saves_gpu_snapshot(runner, monkeypatch, shared):
+    config = ExperimentRunner.resolve_suite_configs('dp-realtrace-rwpt-active-8rps-modelctx2048',
+                                                    allow_shared_gpu=shared)[0]
+    snapshot = dict(allow_shared_gpu=shared, observed_occupants=[])
+    guard = Mock(return_value=snapshot)
+    monkeypatch.setattr(runner, '_acquire_runtime_lock', lambda: None)
+    monkeypatch.setattr(runner, '_check_gpu_availability', guard)
+    monkeypatch.setattr(runner, '_cleanup_slora_processes', lambda **_: None)
+    monkeypatch.setattr(runner, '_cleanup_runtime_state_files', lambda: None)
+    monkeypatch.setattr(subprocess, 'Popen', Mock(return_value=SimpleNamespace(pid=5555)))
+    try:
+        runner._start_server(config)
+        if shared:
+            guard.assert_called_once_with(config.gpu_ids, allow_shared_gpu=True)
+        else:
+            guard.assert_called_once_with(config.gpu_ids)
+        receipt = next((runner.output_dir / 'logs').glob('gpu_preflight_*.json'))
+        assert json.loads(receipt.read_text()) == snapshot
+    finally:
+        runner.server_log.close()
+
+
+def test_shared_gpu_override_reaches_suite_configs(runner, monkeypatch):
+    runner.allow_shared_gpu = True
+    experiment = Mock(return_value=SimpleNamespace(throughput=1.0, avg_latency=1.0))
+    monkeypatch.setattr(runner, 'run_single_experiment', experiment)
+    monkeypatch.setattr(runner, '_stop_server', Mock())
+    runner.run_suite('dp-llama2-multiworker-smoke')
+    assert experiment.call_args.args[0].allow_shared_gpu is True
+
+
 def test_runtime_guard_refuses_foreign_slora_without_signaling(runner, monkeypatch):
+    runner.allow_shared_gpu = True
     monkeypatch.setattr(subprocess, 'run', lambda *_args, **_kwargs: SimpleNamespace(
         stdout='200 200 python -m slora.server.api_server --port 39000\n'))
     monkeypatch.setattr(os, 'kill', Mock(side_effect=AssertionError('foreign kill')))
@@ -127,6 +204,7 @@ def test_runtime_guard_refuses_foreign_slora_without_signaling(runner, monkeypat
 
 
 def test_runtime_lock_blocks_concurrent_runner(runner, tmp_path, monkeypatch):
+    runner.allow_shared_gpu = True
     monkeypatch.setattr(subprocess, 'run', lambda *_args, **_kwargs: SimpleNamespace(stdout=''))
     other = ExperimentRunner(output_dir=str(tmp_path / 'other'))
     runner._acquire_runtime_lock()

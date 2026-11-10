@@ -72,6 +72,7 @@ def run_experiments(args):
         gpu_ids=args.gpu_ids,
         num_workers=args.num_workers,
         validation_log=args.validation_log,
+        allow_shared_gpu=getattr(args, 'allow_shared_gpu', False),
     )
     
     runner.run_suite(args.suite, resume=args.resume)
@@ -289,6 +290,10 @@ def main():
         help='Record worker lifecycle and admission evidence (not for performance runs)'
     )
     parser.add_argument(
+        '--allow-shared-gpu', action='store_true',
+        help='Permit other compute processes on selected GPUs; memory/compute are not isolated'
+    )
+    parser.add_argument(
         '--dry-run', action='store_true',
         help='Print effective suite configs without starting a runner or using GPUs'
     )
@@ -358,7 +363,8 @@ def main():
     if args.dry_run:
         import json
         from dataclasses import asdict
-        configs = ExperimentRunner.resolve_suite_configs(args.suite, args.gpu_ids, args.num_workers)
+        configs = ExperimentRunner.resolve_suite_configs(
+            args.suite, args.gpu_ids, args.num_workers, allow_shared_gpu=args.allow_shared_gpu)
         print(json.dumps([asdict(config) for config in configs], indent=2))
         return
     
@@ -378,8 +384,10 @@ def main():
     # Default: run experiments, then analyze and generate charts
     try:
         start_ts = run_experiments(args)
-        if all(config.workload_type in ('validation', 'cache-validation')
-               for config in ExperimentRunner.resolve_suite_configs(args.suite, args.gpu_ids, args.num_workers)):
+        configs = ExperimentRunner.resolve_suite_configs(
+            args.suite, args.gpu_ids, args.num_workers, allow_shared_gpu=args.allow_shared_gpu)
+        if all(config.workload_type in ('validation', 'cache-validation', 'inference-smoke', 'inference-multi-smoke')
+               for config in configs):
             print('GPU correctness validation finished; excluded from performance analysis.')
             return
         

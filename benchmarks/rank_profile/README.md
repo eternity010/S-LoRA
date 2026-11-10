@@ -14,7 +14,7 @@ Generated checkpoints and raw results are runtime artifacts and are not
 stored in Git.
 
 Native rank-128 checkpoint integration, CPU compatibility checks, and the
-unexecuted GPU validation steps are documented in [RANK128_SUPPORT.md](RANK128_SUPPORT.md).
+GPU validation status are documented in [RANK128_SUPPORT.md](RANK128_SUPPORT.md).
 The preparation tool also accepts an unsharded `adapter_model.safetensors` source.
 It can slice a native rank-128 source down, but never expands rank-64 to rank-128.
 
@@ -24,7 +24,9 @@ LLaMA-2-7B native rank-16/64/128 candidates and download-size planning are in
 as a snapshot; the plan and local receipts record subsequent download status.
 The selected 16/64/128 adapters and NousResearch base model are now downloaded
 and locally checksum/shape verified. SentencePiece is installed and local CPU
-tokenizer checks pass; GPU validation remains pending and defaults are unchanged.
+tokenizer checks pass. Mixed-rank kernel checks now pass on L40 (10 CPU + 16 GPU);
+single-card reanalysis and two-worker real-model smoke checks now pass, with
+whitespace-output quality warnings retained. Defaults are unchanged.
 The follow-up license review prefers the separately pinned EleutherAI warmup
 checkpoint for rank 128; the original CCDS candidate remains uncleared.
 The plan also records writable data-disk locations outside the home quota.
@@ -58,4 +60,11 @@ are excluded because their padding ID is outside the vocabulary. Use the same
 `sentencepiece==0.2.1`; the existing fast/slow loader passes local CPU
 round-trip, BOS, batch and padding checks without changing Torch/Transformers
 or protobuf. Literal special-token strings can still tokenize differently
-between fast/slow modes. Full GPU inference is not yet validated.
+between fast/slow modes. The scoped single-card and two-worker GPU inference
+checks are documented in the experiment plan, not a full numerical equivalence proof.
+
+The first LLaMA-2/L40 sequential TP=1 calibration collected 360 timed requests
+and yields a candidate beta of 0.00953644 (rank-fit R-squared 0.996872).
+Length-pair sensitivity remains substantial; no routing default or old figure was
+changed. See [LLAMA2_L40_CALIBRATION.md](LLAMA2_L40_CALIBRATION.md) for raw-data
+locations, method, uncertainty and backend scope.

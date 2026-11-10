@@ -13,6 +13,36 @@ class ExperimentSuite:
     
     # Predefined experiment suites
     SUITES: Dict[str, Dict[str, List[Any]]] = {
+        "dp-llama2-multiworker-smoke": {
+            "routing_strategy": ["adapter-aware"],
+            "alpha": [0.1],
+            "num_adapters": [12],
+            "req_rate": [1.0],
+            "duration": [120],
+            "workload_type": ["inference-multi-smoke"],
+            "workload_name": ["llama2-multiworker-rank16-64-128-not-performance"],
+            "gpu_ids": ["0,1"],
+            "num_workers": [2],
+            "num_token": [8192],
+            "routing_w1": [1.0],
+            "routing_w2": [0.4],
+            "load_metric": ["rwpt_active"],
+        },
+        "dp-llama2-inference-smoke": {
+            "routing_strategy": ["adapter-aware"],
+            "alpha": [0.1],
+            "num_adapters": [12],
+            "req_rate": [1.0],
+            "duration": [120],
+            "workload_type": ["inference-smoke"],
+            "workload_name": ["llama2-rank16-64-128-not-performance"],
+            "gpu_ids": ["0"],
+            "num_workers": [1],
+            "num_token": [8192],
+            "routing_w1": [1.0],
+            "routing_w2": [0.4],
+            "load_metric": ["rwpt_active"],
+        },
         "dp-cache-residency-validation": {
             "routing_strategy": ["adapter-aware"],
             "alpha": [0.1],
