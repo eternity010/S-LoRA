@@ -102,6 +102,9 @@ CUDA_VISIBLE_DEVICES='' python -m pytest -q benchmarks/workload_v2/tests
 
 ## 查看结果
 
+完整 trace 的功能回放入口与检查范围见 [FUNCTIONAL_REPLAY.md](FUNCTIONAL_REPLAY.md)。
+该入口使用严格 SSE 客户端，明确不是性能实验，也不自动关联实验数据库。
+
 ```text
 outputs/azure_llama2_v2_release1/
   dataset_manifest.json       来源、规则、哈希、tokenizer、权重、所有文件索引

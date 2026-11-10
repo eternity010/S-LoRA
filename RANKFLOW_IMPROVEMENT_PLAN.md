@@ -6,7 +6,7 @@
 尚待验证的实现风险、研究假设分别记录，不能相互替代。
 
 2026-11-04 补充：[FIX-04 / FIX-05：输出 token 完整性修复及 L40 单卡复验](docs/changelog/2026-11-04-token-delivery-fixes.md)。
-这两项不代表 CHECK-01 双 Worker GPU 验证或 CHECK-02 修复已经完成。
+这两项不替代 CHECK-01/CHECK-02 的独立验收，后续各自验证结果见对应小节。
 
 ## 当前基线与推进原则
 
@@ -33,7 +33,7 @@
 | 2 | FIX-02 | 修正批次准入中已驻留 adapter 的显存重复计数 | run2 观察到 9 次旧预算误拒候选，无预算校验错误 | 当前两卡套件通过 |
 | 3 | FIX-03 | 隔离推理 token 缓冲区与原始 prompt | run2 49058 个请求阶段样本无 prompt 长度漂移 | 当前两卡套件通过 |
 | 4 | CHECK-01 | 验证乐观预增与 Worker 上报的因果对齐 | L40 双 Worker 36/36 完成，18 次未覆盖上报的贡献被保留 | 当前双 Worker GPU 套件通过 |
-| 5 | CHECK-02 | 核对 Router 缓存目录与 GPU 实际驻留集合 | 已实现快照同步和未知状态隔离，35 项专项 CPU 回归通过 | 实现完成，待 GPU 验证 |
+| 5 | CHECK-02 | 核对 Router 缓存目录与 GPU 实际驻留集合 | L40 单卡 run2：20 个快照一致，真实淘汰 3 个 rank-64，未命中/复用请求均完成 | 当前单 Worker 专项 GPU 套件通过 |
 | 6 | EXP-01 | 区分旧系数结果，建立修正后版本基线 | 已发现版本与数据时间差异 | 待处理 |
 | 7 | METHOD-01 | 评估批次准入感知的请求等待代价路由 | 方法假设，尚未实现或验证 | 待设计 |
 
@@ -473,6 +473,32 @@ rank-64 逻辑别名填至 3840/4096 cells，再通过普通加载 rank-16 adapt
 只读核对本机模型配置和 CLI dry-run 均成功。本轮未启动 GPU，待用户运行后
 检查 `cache_validation_summary.json`，再决定 CHECK-02 是否完成验收。
 
+### CHECK-02 专项 GPU 验收通过（2026-11-09）
+
+用户运行 `dp-cache-residency-validation`，GPU 0、一张 L40、一个 Worker，
+沿用原 LLaMA-7B 及 rank-16/64 adapter，4096-cell 池；没有引入 LLaMA-2、
+rank-128、主动复制或参数搜索。结果目录为
+`benchmarks/routing_comparison_results/l40_check02_cache_validation/run2/`，诊断子目录
+`dp-cache-residency-validation/diagnostics/server_20261109_214712_361106/`。
+
+- 原始 summary 和独立离线重分析均为 passed，errors/missing_coverage 均为空。
+- 20 个排空检查点的后端驻留映射、Worker 本地/上报目录、Router 原始及
+  已应用目录一致，上报水位覆盖对应操作。初始与最终清空均为 0/4096 cells。
+- 预加载 15 个 rank-64：3840 cells，剩余 256。普通加载 rank-16 真正淘汰
+  3 个 rank-64（bactrian 别名 -0/-1/-2），释放 768、分配 64，最终驻留
+  3136、剩余 960 cells；可用容量增加 704，与释放/分配严格相符。
+- 请求被真实淘汰的 bactrian 别名 -0：第一次 Router 观察为未命中、奖励 0，
+  重载后第二次为命中、奖励 1；均成功完整生成 16 tokens。重载与复用后的
+  驻留均为 576 cells/3 个 adapter，最终重置为空。
+- manifest 的 16 份关键源码 SHA-256 与当前 `b1d6c77` 代码逐项匹配，未覆盖
+  旧 summary 或原始 evidence，没有为核查再次启动模型或改动生产代码。
+
+这次验收只证明上述单 Worker、默认 DP 池化后端及检查点的真实淘汰路径一致性，
+不证明多 Worker 性能收益、任意时刻强一致或其他后端全部正确。summary 标明
+performance_result=false；两条诊断请求的吞吐/延迟不纳入正式实验曲线。
+下一步为 rank-128 两条 GPU 内核路径与 LLaMA-2 单卡混合 rank 推理冒烟，再做
+L40 参数校准与修正后基线。此次仅记录验收，不提交或推送 Git。
+
 ## EXP-01：版本一致性与修正后基线
 
 ### 多 rank 扩展准备（2026-11-09）
@@ -490,6 +516,33 @@ rank-128 Q/K/V/O adapter 基于 LLaMA-2-7B，未下载或冒充兼容模型。
 本轮主 CPU 回归 570 passed，16 项 GPU 检查 skipped，8 个已知历史失败排除
 保持不变。原有 rank-16/64 文件通过新的 CPU 结构及形状检查；没有新权重下载，
 没有 GPU 运行、Git 提交或推送。
+
+### rank-128 首轮 GPU 验证与测试参照修正（2026-11-09）
+
+用户在 L40 GPU 0 执行 `test/kernel/test_rank128_correctness.py`，原始结果
+8 passed、8 failed。四个投影的 A 路径在 BGMV/Triton 下均通过；B 路径都在
+CPU 参照矩阵乘法处报 `(1x8) @ (4096x8)` 等形状错误，尚未执行对应内核。
+这是此前新增测试漏了 B 的转置，不是已观测到的 GPU 数值不一致。
+
+核对实际 B 打包和既有多 rank 测试后，仅将参照修为
+`x[:, :rank] @ packed.reshape(hidden, rank).T * scale`，未改生产实现或放宽
+容差。共用参照函数补充 10 项 CPU 非方阵布局回归（五 rank 的 A/B），GPU
+skip 移到 GPU 函数，保证无 GPU 时仍能发现参照错误。相关专项 92 passed、
+16 skipped。修正后完整文件应为 26 passed（10 CPU + 16 GPU），尚待用户在
+空闲 GPU 重跑；不把首轮 8 项 A 通过扩写成全部 kernel 通过，未启动 GPU 或提交。
+原始失败附件 `de4eb6ff-708e-4a30-9205-3dce346d11db/Pasted text.txt` 保留。
+
+### rank-128 内核复验通过（2026-11-09）
+
+用户在同一 L40 GPU 0 重跑修正后的测试文件，提供的完整日志为
+26 passed in 6.71s，无失败、跳过或排除。其中 10 项 CPU 参照及 16 项 GPU
+用例全部通过；后者覆盖五种混合 rank 的 Q/K/V/O、A/B、BGMV/Triton prefill，
+沿用原容差，未修改生产内核。首轮测试参照错误已闭环，历史失败日志保留。
+
+此结论限于本测试的随机张量/形状/布局，不代表真实 LLaMA-2 + rank-16/64/128
+已完成推理。下一步先做单卡真实权重的单请求、混合批次与加载/复用冒烟，再校准
+beta/w2 和建立新基线。本轮仅依据用户运行日志记录验收，未再次启动 GPU、提交
+或推送 Git，测试参照修正仍在工作区待提交。
 
 ### LLaMA-2 补充模型资产准备（2026-11-09）
 
@@ -670,8 +723,74 @@ auto/slow 各 8 个样例往返、BOS、批编码/padding 及 ID 范围通过，
 - [x] CHECK-01：完成 L40 扩展套件的双 Worker GPU 验证，实际覆盖未确认上报交错。
 - [x] CHECK-02：完成代码核查及 CPU 见证，确认内部淘汰误报、预加载漏报等风险。
 - [x] CHECK-02：实现缓存元数据同步修复及 CPU 回归。
-- [ ] CHECK-02：完成专门的缓存集合一致性及真实淘汰 GPU 验证。
+- [x] CHECK-02：L40 单 Worker run2 完成真实淘汰、20 个三方一致快照及未命中/复用验证。
+- [x] rank-128：L40 复验 10 项 CPU 参照 + 16 项 GPU 内核通过。
+- [x] LLaMA-2 单卡真实推理：run2 原空白误判保留，修订协议/独立解码的离线复核通过，2 条质量警告。
+- [x] LLaMA-2 多卡：构建独立套件，双/三 Worker 计划和逐卡覆盖的 CPU 回归完成。
+- [x] LLaMA-2 双卡：run1_sharedgpu 真实运行通过，两个 Worker 各完成三档 rank 全部覆盖。
 - [ ] EXP-01：建立版本明确、修正后的实验基线。
 - [ ] METHOD-01：完成测量与设计，再决定是否实现。
 
-下一步为 CHECK-02 的专门 GPU 验证；性能实验与方法研究尚未完成。
+LLaMA-2 单卡真实权重推理冒烟已离线复核，修正后性能实验与方法研究尚未完成。
+已准备 `dp-llama2-inference-smoke` 独立套件：三档冷加载、驻留复用与长 prompt
+混合批次共 12 个请求，具体运行命令和通过标准见
+[LLAMA2_INFERENCE_SMOKE.md](benchmarks/LLAMA2_INFERENCE_SMOKE.md)。
+2026-11-09 本机资产 CPU 预检与相关 223 项回归通过，未启动 GPU，不能记为推理验收完成。
+2026-11-10 用户 run2 已实际运行 GPU；12 个请求、三档混合批次及派发排空覆盖齐全。
+两个 rank-64 长请求真实生成换行，旧检查器因此失败。新增独立文本解码核对后，
+另存 `inference_smoke_reanalysis_v2` 复核通过（2 条质量警告），原始失败文件不覆盖。
+本轮仅修订检查脚本，无推理代码变更或 GPU 重跑；相关 CPU 回归 232 项通过。
+
+2026-11-10 另行构建 `dp-llama2-multiworker-smoke`，默认双卡 24 请求，三卡为
+36 请求。准备阶段临时关闭缓存奖励，完整路由阶段恢复原参数，不增加定向派发接口。
+逐 Worker 检查三档冷加载/复用、混合 active、长 prefill、实际接收位置及派发排空；
+未覆盖的 Worker 不得被全局覆盖抵消。失败分支也尝试恢复配置。
+相关 CPU 回归 269 项通过，本机真实资产预检未初始化 CUDA，原单卡证据仍复核通过。
+运行说明见 [LLAMA2_MULTIWORKER_SMOKE.md](benchmarks/LLAMA2_MULTIWORKER_SMOKE.md)，
+尚未运行多卡 GPU 实验或提交本轮改动。
+
+同日按需增加 `--allow-shared-gpu`：默认仍拒绝已有计算进程，显式开启后允许共用
+GPU，记录配置许可及启动占用快照，共享/默认模式的 checkpoint 分开。
+不绕过全局运行时锁或另一个 S-LoRA 服务检查，不结束、暂停外部进程；
+不保证显存余量、计算隔离或性能可比性。相关 CPU 回归 276 项通过，未运行 GPU。
+
+随后用户完成双卡 `l40_llama2_multiworker_smoke/run1_sharedgpu`：原始摘要直接
+passed，24/24 HTTP 请求，Worker 0/1 各 12 个接收和成功结束；逐卡冷加载、
+驻留复用贪心一致性、三档混合 active 及长 prefill 分支条件覆盖全部通过。
+4 条 rank-64 长请求纯换行警告保留。全量离线独立分析与原摘要一致，10 项源码
+哈希均匹配；派发 sent/received=24/24，最终排空，8 次未覆盖水位贡献保留。
+本次服务进程组已清空，外部 SGLang 进程仍在；未重跑 GPU 或改写原始结果。
+这仅是双卡共享环境的功能验收，不作为性能结果。三卡未实跑，L40 rank 代价校准
+和正式性能基线仍待进行，详情见多卡验证说明。
+
+2026-11-10 用户完成首轮 LLaMA-2/L40 rank profiling：TP=1、单序列、每请求一个
+输出 token，rank 0/8/16/32/64/128、长度 256/512/1024，各 20 次，360 条计时完整。
+按中位数 TTFT 对长度的斜率归一化再拟合 rank，候选 beta=0.00953644、R²=0.996872。
+重复采样 bootstrap 区间约 [0.0092454, 0.0099703]，但不同长度区间得到
+0.0083326--0.0137583，不能把区间内较高 R² 当作跨长度/批次/backend 的精确证明。
+原始数据未改写，分析另存 run1/analysis_v1；没有修改默认 beta=0.00845、旧论文图
+或启动新 GPU 实验。正式 DP 路径适用性和性能基线仍待检查，记录见
+[LLAMA2_L40_CALIBRATION.md](benchmarks/rank_profile/LLAMA2_L40_CALIBRATION.md)。
+
+2026-11-10 建立独立 `benchmarks/workload_v2/`：原始 CSV 连续有效请求提取、
+三档 rank 份额、rank 内 Zipf-1 热度、固定配额随机标签及全局时间缩放。
+从原始一周 CSV 的 0/3600/86400 秒偏移各取 1440 请求，生成三 seed × 三场景 ×
+6/8/10 RPS 共 81 个 JSONL（116640 条派生记录、4320 条独立源记录），约 35 MiB。
+输出在 `workload_v2/outputs/azure_llama2_v2_release1`，全量审计 passed。
+源 CSV、旧数据/图及 beta 默认值未修改；共享 trace loader 仅新增版本化精确
+token prompt 配方支持，旧数据逻辑保留。371 项相关 CPU 回归通过，未启动 GPU。
+注意约 34%--37% 的原始片段请求被 2048 总 token 限制过滤，需披露代表性边界；
+旧 beta/外部系统客户端尚未迁移到新数据。具体规则与验收见
+[新版数据集](benchmarks/workload_v2/README.md) 和 [Release 1](benchmarks/workload_v2/RELEASE1.md)。
+
+2026-11-10 新增独立 workload-v2 功能回放入口，不接数据库、不改旧套件；
+对 w00/seed2027/production_reference/6RPS 的完整 1440 请求保留到达时间与长度，
+使用严格 SSE 客户端、独立 tokenizer 解码、Router/Worker 身份及派发排空检查。
+CPU 回归共 398 项通过。首次启动因裸 python 落入 base 环境在发送前失败，
+在新入口固定 PATH/PYTHONPATH 后，双卡共享 GPU 0/1 实际运行直接 passed。
+100 adapter 全覆盖，rank 16/64/128 请求分别 115/756/569，两 Worker 各 729/711。
+保留 299 个纯空白/空文本质量警告；没有据此证明语义质量或完整 logits 等价。
+日志离线复核全部功能检查一致；关停阶段追加 28 次上报，原摘要不覆盖。
+本次服务进程组已清空，结果在用户目录 rankflow-results/runs/ 下，数据库仍无运行
+条目。没有生成性能汇总、改变默认 beta 或重做其他场景，详情见
+[新数据集功能回放](benchmarks/workload_v2/FUNCTIONAL_REPLAY.md)。
