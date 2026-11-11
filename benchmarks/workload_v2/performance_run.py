@@ -1,0 +1,457 @@
+"""Managed single-run lifecycle for workload-v2 performance measurements."""
+
+import asyncio
+import csv
+from dataclasses import asdict
+from datetime import datetime, timezone
+import importlib.metadata
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from uuid import uuid4
+
+from .common import RANKS, sha256
+from .performance_replay import finite, json_digest, replay_requests, require, summarize, validate_plan
+
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_OUTPUT_ROOT = Path('/home/hzheng/rankflow-results/runs')
+
+
+class SnapshotPending(RuntimeError):
+    pass
+
+
+class GPUInterference(RuntimeError):
+    pass
+
+
+class RunInterrupted(KeyboardInterrupt):
+    def __init__(self, signum):
+        self.signum = signum
+        super().__init__(f'Interrupted by signal {signum}')
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def git_identity():
+    try:
+        commit = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, capture_output=True,
+                                text=True, check=True, timeout=5).stdout.strip()
+        diff = subprocess.run(['git', 'diff', '--binary', 'HEAD'], cwd=ROOT, capture_output=True,
+                              check=True, timeout=5).stdout
+        import hashlib
+        return dict(commit=commit, tracked_worktree_dirty=bool(diff),
+                    tracked_diff_sha256=hashlib.sha256(diff).hexdigest(),
+                    note='Relevant untracked sources are recorded individually in source_sha256')
+    except (OSError, subprocess.SubprocessError) as error:
+        return dict(commit=None, error=str(error))
+
+
+def atomic_write(path, value, *, jsonl=False):
+    path = Path(path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                         prefix='.' + path.name, delete=False) as handle:
+            temporary = Path(handle.name)
+            if jsonl:
+                for row in value:
+                    handle.write(json.dumps(row, sort_keys=True, allow_nan=False) + '\n')
+            else:
+                json.dump(value, handle, sort_keys=True, indent=2, allow_nan=False)
+                handle.write('\n')
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def check_port(host, port):
+    require(host in ('127.0.0.1', 'localhost') and type(port) is int and 1024 <= port <= 65535,
+            'Managed runs require a localhost unprivileged port')
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(('127.0.0.1', port))
+
+
+def expected_adapters(config, plan):
+    templates = [str(Path(plan['adapter_sources'][rank]).resolve()) for rank in RANKS]
+    # The existing launcher registers complete template groups, including its unused tail.
+    return [f'{template}-{index}' for index in range(config.num_adapters // len(templates) + 1)
+            for template in templates]
+
+
+def check_snapshot(stats, config, plan, run_id, barrier_wall, *, expected_count,
+                   empty_cache=False, epoch=None, router_pid=None, max_age=5):
+    snapshot = stats.get('performance_snapshot', {})
+    if snapshot.get('run_id') != run_id:
+        if epoch is not None:
+            raise ValueError('Performance server identity changed')
+        raise SnapshotPending('Waiting for this run\'s server receipt')
+    require(snapshot.get('version') == 1, 'Unsupported performance receipt version')
+    require(isinstance(snapshot.get('routing_epoch'), str) and snapshot['routing_epoch'], 'Missing routing epoch')
+    require(type(snapshot.get('router_pid')) is int and snapshot['router_pid'] > 0, 'Missing router PID')
+    if epoch is not None:
+        require(snapshot['routing_epoch'] == epoch and snapshot['router_pid'] == router_pid,
+                'Router restarted or was replaced during measurement')
+    require(stats.get('routing_strategy') == config.routing_strategy
+            and stats.get('num_workers') == config.num_workers
+            and stats.get('gpu_ids') == [int(gpu) for gpu in config.gpu_ids.split(',')], 'Server topology differs')
+    require(snapshot.get('model_dir') == str(Path(plan['base_model']).resolve()), 'Wrong base model path')
+    aliases = expected_adapters(config, plan)
+    require(snapshot.get('registered_adapters_sha256') == json_digest(aliases)
+            and snapshot.get('registered_adapter_count') == len(aliases), 'Server adapter mapping differs')
+    require(snapshot.get('num_token') == config.num_token
+            and snapshot.get('max_lora_ratio') == config.max_lora_ratio
+            and snapshot.get('replication_enabled') is False, 'Server memory/replication config differs')
+    routing = snapshot.get('routing', {})
+    require(routing.get('profiled_rank_beta') == config.profiled_rank_beta
+            and routing.get('load_metric') == config.load_metric, 'Server beta/load metric differs')
+    if config.routing_strategy == 'adapter-aware':
+        require(all(routing.get(key) == getattr(config, 'routing_' + key) for key in ('w1', 'w2', 'w3')),
+                'Applied routing weights differ')
+    timestamp = stats.get('timestamp')
+    if (not finite(timestamp) or timestamp < barrier_wall or not 0 <= time.time() - timestamp <= max_age):
+        raise SnapshotPending('Stats receipt is not fresh enough')
+    routed = stats.get('total_requests')
+    require(type(routed) is int and routed >= 0, 'Invalid routed request count')
+    require(routed <= expected_count, 'Unexpected extra requests reached the managed server')
+    require(stats.get('failed_requests') == 0, 'Router reported failed dispatches')
+    if routed < expected_count:
+        raise SnapshotPending('Routing counts have not reached the replay count')
+    counts = stats.get('worker_request_counts', {})
+    require(set(counts) == {str(i) for i in range(config.num_workers)}
+            and all(type(v) is int and v >= 0 for v in counts.values())
+            and sum(counts.values()) == routed, 'Worker routing counts do not balance')
+    workers = snapshot.get('workers', {})
+    if set(workers) != {str(i) for i in range(config.num_workers)}:
+        raise SnapshotPending('Missing Worker receipts')
+    for worker in workers.values():
+        if worker.get('profiled_rank_beta') is None:
+            raise SnapshotPending('Missing Worker beta metadata')
+        require(worker['profiled_rank_beta'] == config.profiled_rank_beta, 'Worker beta differs from Router beta')
+        for key in ('queue_length', 'waiting', 'prefilling', 'active', 'cached_adapter_count',
+                    'pending_dispatch_count', 'uncertain_dispatch_count', 'report_seq'):
+            require(type(worker.get(key)) is int and worker[key] >= 0, 'Invalid Worker receipt: ' + key)
+        fresh = all(finite(worker.get(key)) and worker[key] >= barrier_wall
+                    and 0 <= time.time() - worker[key] <= max_age
+                    for key in ('worker_report_time', 'router_received_time'))
+        if (not fresh or worker['report_seq'] == 0 or worker.get('is_healthy') is not True
+                or worker.get('cache_state_valid') is not True):
+            raise SnapshotPending('Worker state is stale, unhealthy or cache-unknown')
+        if config.routing_strategy == 'adapter-aware':
+            require(worker.get('routing_epoch') == snapshot['routing_epoch'], 'Worker epoch differs')
+            ack, issued = worker.get('ack_dispatch_seq'), worker.get('issued_dispatch_seq')
+            require(type(ack) is int and type(issued) is int and 0 <= ack <= issued, 'Invalid dispatch watermark')
+            # Rolled-back sequences need not be acknowledged; no outstanding reservation is allowed.
+        if any(worker[key] for key in ('queue_length', 'waiting', 'prefilling', 'active',
+                                       'pending_dispatch_count', 'uncertain_dispatch_count')):
+            raise SnapshotPending('Worker or dispatch ledger has not drained')
+        if empty_cache and worker['cached_adapter_count']:
+            raise SnapshotPending('Cold-cache reset not yet observed')
+    return snapshot
+
+
+def wait_snapshot(runner, config, plan, run_id, barrier_wall, *, timeout=60, **kwargs):
+    deadline, last = time.monotonic() + timeout, 'No server stats'
+    while True:
+        require(runner.server_process is not None and runner.server_process.poll() is None,
+                'Owned server exited while waiting for a receipt')
+        try:
+            response = runner._local_http.get(runner.server_host + '/routing_stats', timeout=min(5, timeout))
+            response.raise_for_status()
+            stats = response.json()
+            check_snapshot(stats, config, plan, run_id, barrier_wall, **kwargs)
+            return stats
+        except SnapshotPending as error:
+            last = str(error)
+        except (OSError, json.JSONDecodeError) as error:
+            last = str(error)
+        if time.monotonic() >= deadline:
+            raise TimeoutError('Server receipt timed out: ' + last)
+        time.sleep(.1)
+
+
+class GPUObserver:
+    """Sample ownership on selected GPUs, never signal any observed process."""
+    def __init__(self, gpu_ids, pgid):
+        self.selected = set(gpu_ids.split(','))
+        self.pgid, self.samples = pgid, []
+        result = subprocess.run(['nvidia-smi', '--query-gpu=index,uuid,name,memory.total,driver_version',
+                                 '--format=csv,noheader,nounits'], capture_output=True, text=True, check=True, timeout=10)
+        rows = list(csv.reader(result.stdout.splitlines(), skipinitialspace=True))
+        require(all(len(row) == 5 for row in rows), 'Malformed GPU inventory')
+        self.inventory = [dict(zip(('index', 'uuid', 'name', 'memory_total_mib', 'driver_version'), row)) for row in rows]
+        self.ids = {row['uuid']: row['index'] for row in self.inventory}
+        require(self.selected <= set(self.ids.values()), 'Selected GPU missing from inventory')
+
+    def sample(self):
+        stamp = dict(at_utc=utc_now(), processes=[], errors=[])
+        owned_gpus = set()
+        try:
+            result = subprocess.run(['nvidia-smi', '--query-compute-apps=pid,gpu_uuid',
+                                     '--format=csv,noheader,nounits'], capture_output=True, text=True, check=True, timeout=10)
+            for row in csv.reader(result.stdout.splitlines(), skipinitialspace=True):
+                if not row:
+                    continue
+                require(len(row) == 2, 'Malformed GPU process record')
+                pid, gpu = int(row[0]), self.ids.get(row[1])
+                require(gpu is not None, 'Unrecognized GPU UUID; cannot establish isolation')
+                try:
+                    owned = os.getpgid(pid) == self.pgid and Path(f'/proc/{pid}').stat().st_uid == os.getuid()
+                except OSError:
+                    owned = False
+                if gpu in self.selected or owned:
+                    stamp['processes'].append(dict(pid=pid, gpu_id=gpu, owned=owned))
+                    if owned:
+                        owned_gpus.add(gpu)
+                    if not owned or gpu not in self.selected:
+                        stamp['errors'].append(f'Unowned or wrong-device GPU process: {pid} on GPU {gpu}')
+            if not self.selected <= owned_gpus:
+                stamp['errors'].append('Missing owned CUDA process on selected GPUs')
+        except Exception as error:
+            stamp['errors'].append(f'GPU observation failed: {type(error).__name__}: {error}')
+        self.samples.append(stamp)
+        if stamp['errors']:
+            raise GPUInterference('; '.join(stamp['errors']))
+        return stamp
+
+
+async def monitored_replay(runner, plan, records, observer, request_timeout, interval):
+    await asyncio.to_thread(observer.sample)
+    stop = asyncio.Event()
+
+    async def watch():
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=interval)
+            except asyncio.TimeoutError:
+                await asyncio.to_thread(observer.sample)
+
+    client = asyncio.create_task(replay_requests(runner.server_host, plan, timeout_s=request_timeout, records=records))
+    watcher = asyncio.create_task(watch())
+    try:
+        done, _ = await asyncio.wait((client, watcher), return_when=asyncio.FIRST_COMPLETED)
+        if watcher in done:
+            await watcher
+            raise RuntimeError('GPU observation stopped unexpectedly')
+        result = await client
+        stop.set()
+        await watcher
+        await asyncio.to_thread(observer.sample)
+        return result
+    finally:
+        stop.set()
+        if not client.done():
+            client.cancel()
+        await asyncio.gather(client, watcher, return_exceptions=True)
+
+
+def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_ROOT,
+        host='127.0.0.1', port=38000, startup_timeout=4200, request_timeout=600,
+        drain_timeout=60, gpu_poll_interval=5, runner_factory=None, observer_factory=None,
+        port_checker=check_port):
+    from ..routing_experiment.runner import ExperimentRunner
+
+    validate_plan(plan)
+    config.validate()
+    require(host in ('127.0.0.1', 'localhost') and type(port) is int and 1024 <= port <= 65535,
+            'Managed runs require a localhost unprivileged port')
+    require(plan['identity']['config'] == asdict(config), 'Config differs from CPU plan')
+    require(config.allow_shared_gpu is False and config.enable_replication is False,
+            'Performance runs require exclusive GPUs and replication disabled')
+    for name, value in dict(startup_timeout=startup_timeout, request_timeout=request_timeout,
+                            drain_timeout=drain_timeout, gpu_poll_interval=gpu_poll_interval).items():
+        require(finite(value) and value > 0, name + ' must be finite and positive')
+    require(gpu_poll_interval >= 1, 'GPU sampling interval must be at least one second')
+    run_id = 'run-' + uuid4().hex
+    output = Path(output_dir).resolve() if output_dir else Path(output_root).resolve() / run_id
+    output.mkdir(parents=True, exist_ok=False)
+    sources = set(plan['identity']['client_source_sha256']) | {
+        'benchmarks/workload_v2/performance_run.py', 'benchmarks/launch_server.py', 'benchmarks/exp_suite.py',
+        'benchmarks/routing_experiment/runner.py', 'slora/server/router/dp_manager.py',
+        'slora/server/api_server.py', 'slora/server/router/worker_state_reporter.py',
+        'slora/server/router/gpu_worker.py', 'slora/server/router/req_queue.py',
+        'slora/server/router/dispatch_tracker.py', 'slora/server/router/model_infer/model_rpc.py',
+        'slora/models/peft/lora_unordered_batch_infer.py',
+        'slora/models/peft/triton_kernel/lora/lora_prefill.py'}
+    packages = {}
+    for name in ('torch', 'transformers', 'tokenizers', 'numpy', 'aiohttp', 'triton'):
+        try:
+            packages[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            packages[name] = None
+    manifest = dict(run_id=run_id, created_at=utc_now(), python=sys.executable, packages=packages,
+                    git=git_identity(),
+                    plan=plan, protocol='managed-performance-v1', cache_protocol='fresh-server-cold-adapter-cache',
+                    measured_logs=dict(debug=False, validation=False, routing_decisions=False),
+                    source_sha256={name: sha256(ROOT / name) for name in sorted(sources)},
+                    gpu_observation=dict(interval_s=gpu_poll_interval, scope='sampled, not a GPU reservation'),
+                    database_registration=False, result_authority='summary.json')
+    summary = dict(run_id=run_id, status='running', phase='preparing', errors=[],
+                   performance_result=False, cleanup_confirmed=False)
+    atomic_write(output / 'manifest.json', manifest)
+    atomic_write(output / 'summary.json', summary)
+    runner, observer, records, receipts, measured = None, None, [], {}, None
+    old_handlers = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
+    environment = dict(SLORA_REAL_MODEL=plan['base_model'],
+        SLORA_REAL_ADAPTER_DIRS=':'.join(plan['adapter_sources'][rank] for rank in RANKS),
+        SLORA_PERFORMANCE_RUN_ID=run_id, TOKENIZERS_PARALLELISM='false', DEBUG='0',
+        PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ.get('PATH', ''),
+        PYTHONPATH=str(ROOT) + (os.pathsep + os.environ['PYTHONPATH'] if os.environ.get('PYTHONPATH') else ''),
+        SLORA_VALIDATION_DIR=None, SLORA_ROUTING_DEBUG_FILE=None, SLORA_CACHE_VALIDATION=None)
+    old_environment = {key: os.environ.get(key) for key in environment}
+    cleaning, signal_number, active_replay_task = False, None, None
+
+    def interrupted(number, frame):
+        nonlocal signal_number
+        if cleaning:
+            return
+        signal_number = number
+        if active_replay_task is not None:
+            active_replay_task.cancel()
+        else:
+            raise RunInterrupted(number)
+
+    async def execute_replay():
+        nonlocal active_replay_task
+        active_replay_task = asyncio.current_task()
+        try:
+            return await monitored_replay(runner, plan, records, observer, request_timeout, gpu_poll_interval)
+        finally:
+            active_replay_task = None
+
+    def checkpoint(phase):
+        summary['phase'] = phase
+        atomic_write(output / 'summary.json', summary)
+
+    try:
+        for key, value in environment.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        runner = (runner_factory or ExperimentRunner)(output_dir=str(output), model_setting='Real',
+            server_host=f'http://{host}:{port}', benchmarks_dir=str(ROOT / 'benchmarks'),
+            debug=False, validation_log=False, allow_shared_gpu=False)
+        for number in old_handlers:
+            signal.signal(number, interrupted)
+        runner._acquire_runtime_lock()
+        port_checker(host, port)
+        checkpoint('starting')
+        runner._start_server(config)
+        require(runner._gpu_preflight.get('allow_shared_gpu') is False
+                and runner._gpu_preflight.get('observed_occupants') == [], 'Exclusive GPU preflight was not confirmed')
+        manifest['server_process_group'] = runner._server_pgid
+        manifest['gpu_preflight'] = runner._gpu_preflight
+        atomic_write(output / 'manifest.json', manifest)
+        runner._wait_for_server(timeout=startup_timeout)
+        require(runner._validation_enabled is False and runner._current_routing_debug_file is None,
+                'Heavy diagnostics unexpectedly enabled')
+        observer = (observer_factory or GPUObserver)(config.gpu_ids, runner._server_pgid)
+        observer.sample()
+        if config.routing_strategy == 'adapter-aware':
+            require(runner._update_routing_config(w1=config.routing_w1, w2=config.routing_w2,
+                    w3=config.routing_w3, load_metric=config.load_metric, reset_stats=True), 'Routing update not confirmed')
+        require(runner._reset_adapter_cache(), 'Cold-cache reset not confirmed')
+        barrier = time.time()
+        before = wait_snapshot(runner, config, plan, run_id, barrier,
+                               timeout=drain_timeout, expected_count=0, empty_cache=True)
+        identity = before['performance_snapshot']
+        require(str(identity['router_pid']) in runner._get_slora_pids(), 'Receipt is not from an owned router process')
+        receipts['before'] = before
+        checkpoint('replaying')
+        measured = asyncio.run(execute_replay())
+        client_summary = summarize(plan, measured['records'], measured['elapsed_s'], tokenizer)
+        summary['client'] = client_summary
+        require(client_summary['status'] == 'passed', 'Client completeness/protocol/timing checks failed')
+        checkpoint('draining')
+        receipts['after'] = wait_snapshot(runner, config, plan, run_id, time.time(), timeout=drain_timeout,
+            expected_count=len(plan['requests']), epoch=identity['routing_epoch'], router_pid=identity['router_pid'])
+        observer.sample()
+        require(all(sha256(ROOT / name) == digest for name, digest in manifest['source_sha256'].items()),
+                'Source files changed during the run')
+        ending_git = git_identity()
+        require(all(ending_git.get(key) == manifest['git'].get(key)
+                    for key in ('commit', 'tracked_diff_sha256')), 'Git source identity changed during the run')
+        metrics = dict(client_summary['metrics'])
+        after = receipts['after']
+        for name in ('cache_hits', 'cache_misses', 'cache_unknowns'):
+            require(type(after.get(name)) is int and after[name] >= 0, 'Missing/invalid cache observation counts')
+            metrics[name] = after[name]
+        observed = after['cache_hits'] + after['cache_misses']
+        metrics['cache_hit_rate'] = after['cache_hits'] / observed if observed else None
+        summary.update(status='completed', validation_status='passed', metrics=metrics,
+                       worker_request_counts=after['worker_request_counts'],
+                       metric_definitions=dict(client_summary['metric_definitions'],
+                           cache_hit_rate='hits/(hits+misses), unknown observations excluded; null if denominator is zero'))
+    except (RunInterrupted, KeyboardInterrupt, asyncio.CancelledError) as error:
+        signal_number = signal_number or getattr(error, 'signum', signal.SIGINT)
+        summary.update(status='interrupted', validation_status='incomplete')
+        summary['errors'].append(str(error) or 'Interrupted')
+    except GPUInterference as error:
+        summary.update(status='invalid', validation_status='failed')
+        summary['errors'].append(str(error))
+    except Exception as error:
+        summary.update(status='failed', validation_status='failed')
+        summary['errors'].append(f'{type(error).__name__}: {error}')
+    finally:
+        cleaning = True
+        if runner is not None:
+            try:
+                runner._stop_server()
+                summary['cleanup_confirmed'] = True
+            except Exception as error:
+                summary['status'] = 'failed'
+                summary['errors'].append(f'Cleanup failed: {type(error).__name__}: {error}')
+            finally:
+                try:
+                    runner._local_http.close()
+                except Exception as error:
+                    summary['status'] = 'failed'
+                    summary['errors'].append(f'HTTP session close failed: {error}')
+        for number, handler in old_handlers.items():
+            signal.signal(number, handler)
+        for key, value in old_environment.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        summary.update(finished_at=utc_now(), observed_requests=len(records),
+                       performance_result=summary['status'] == 'completed' and summary['cleanup_confirmed'])
+        manifest['gpu_inventory'] = observer.inventory if observer is not None else []
+        if measured is not None:
+            manifest['replay_start_utc'] = measured['replay_start_utc']
+        try:
+            atomic_write(output / 'request_records.jsonl', sorted(records, key=lambda r: r['trace_req_id']), jsonl=True)
+            atomic_write(output / 'server_receipts.json', receipts)
+            atomic_write(output / 'gpu_observations.json', observer.samples if observer is not None else [])
+            atomic_write(output / 'manifest.json', manifest)
+            summary['phase'] = 'finished'
+            atomic_write(output / 'summary.json', summary)
+        except Exception as error:
+            summary.update(status='failed', performance_result=False)
+            summary['errors'].append(f'Persistence failed: {type(error).__name__}: {error}')
+            try:
+                atomic_write(output / 'summary.json', summary)
+            except Exception:
+                pass
+    print('Run: ' + run_id + '\nResults: ' + str(output), flush=True)
+    print(json.dumps(summary, indent=2, allow_nan=False), flush=True)
+    exit_code = 0 if summary['performance_result'] else (128 + signal_number if signal_number else 1)
+    return summary, exit_code

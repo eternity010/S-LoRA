@@ -105,6 +105,11 @@ CUDA_VISIBLE_DEVICES='' python -m pytest -q benchmarks/workload_v2/tests
 完整 trace 的功能回放入口与检查范围见 [FUNCTIONAL_REPLAY.md](FUNCTIONAL_REPLAY.md)。
 该入口使用严格 SSE 客户端，明确不是性能实验，也不自动关联实验数据库。
 
+新版性能入口、CPU 验收及指标口径见
+[PERFORMANCE_REPLAY.md](PERFORMANCE_REPLAY.md)。`--dry-run` 仅做 CPU 预检，
+`--run` 管理独占 GPU 的 fresh-server 实验、配置回执、排空和结果保存。
+完整运行器已完成 CPU 验收，真实 GPU 端到端性能验收仍待进行；不自动关联数据库。
+
 ```text
 outputs/azure_llama2_v2_release1/
   dataset_manifest.json       来源、规则、哈希、tokenizer、权重、所有文件索引

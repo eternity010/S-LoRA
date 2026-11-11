@@ -1357,6 +1357,41 @@ class DataParallelRouterManager:
                 import traceback
                 traceback.print_exc()
     
+    def _performance_snapshot(self, run_id: str) -> dict:
+        """Small read-only receipts; enabled only for managed performance runs."""
+        import hashlib
+
+        aware = isinstance(self.router, AdapterAwareRouter)
+        config = self.router.config if aware else self._get_routing_config()
+        states = self.worker_state_cache.get_all()
+        workers = {}
+        for worker_id in range(self.num_workers):
+            state = self._dispatch_tracker.reported[worker_id] if aware else states[worker_id]
+            pending = self._dispatch_tracker.pending[worker_id] if aware else {}
+            workers[str(worker_id)] = dict(
+                report_seq=state.report_seq, worker_report_time=state.worker_report_time,
+                router_received_time=state.router_received_time, is_healthy=state.is_healthy,
+                cache_state_valid=state.cache_state_valid, cached_adapter_count=len(state.cached_adapters),
+                queue_length=state.queue_length, waiting=state.waiting_request_count,
+                prefilling=state.prefilling_request_count, active=state.current_batch_size,
+                pending_dispatch_count=len(pending), uncertain_dispatch_count=sum(p.uncertain for p in pending.values()),
+                issued_dispatch_seq=self._dispatch_tracker.issued[worker_id] if aware else None,
+                ack_dispatch_seq=state.ack_dispatch_seq if aware else None,
+                routing_epoch=state.routing_epoch if aware else None,
+                profiled_rank_beta=getattr(self, '_performance_worker_betas', {}).get(worker_id))
+        return dict(version=1, run_id=run_id, router_pid=os.getpid(), routing_epoch=self._routing_epoch,
+                    model_dir=os.path.realpath(self.args.model_dir),
+                    registered_adapters_sha256=hashlib.sha256(json.dumps(
+                        [os.path.realpath(path) for path in self.args.lora_dirs], sort_keys=True).encode()).hexdigest(),
+                    registered_adapter_count=len(self.args.lora_dirs),
+                    num_token=self.args.max_total_token_num, max_lora_ratio=self.args.max_lora_ratio,
+                    serving_limits={key: getattr(self.args, key, None) for key in (
+                        'batch_max_tokens', 'max_req_input_len', 'max_req_total_len', 'running_max_req_size')},
+                    replication_enabled=getattr(self.args, 'enable_replication', False),
+                    routing=dict(w1=config.w1, w2=config.w2, w3=config.w3,
+                                 load_metric=config.load_metric, profiled_rank_beta=config.profiled_rank_beta),
+                    workers=workers)
+
     def _write_stats_file(self, stats_file: str = "/tmp/slora_routing_stats.json") -> None:
         """
         将当前路由统计写入 stats 文件（原子写入）
@@ -1423,6 +1458,10 @@ class DataParallelRouterManager:
                     'w3': routing_config.w3,
                     'load_metric': routing_config.load_metric,
                 }
+
+            performance_run_id = os.environ.get('SLORA_PERFORMANCE_RUN_ID')
+            if performance_run_id:
+                stats_data['performance_snapshot'] = self._performance_snapshot(performance_run_id)
             
             temp_file = stats_file + ".tmp"
             with open(temp_file, 'w') as f:
@@ -1790,6 +1829,7 @@ class DataParallelRouterManager:
         
         # 统计接收到的状态上报数量
         state_report_count = 0
+        performance_receipts = bool(os.environ.get('SLORA_PERFORMANCE_RUN_ID'))
         
         while True:
             try:
@@ -1851,6 +1891,11 @@ class DataParallelRouterManager:
                             initial.is_healthy = False
                             self._publish_worker_load(worker_id)
                         continue
+
+                if performance_receipts:
+                    if not hasattr(self, '_performance_worker_betas'):
+                        self._performance_worker_betas = {}
+                    self._performance_worker_betas[worker_id] = message.get('profiled_rank_beta')
                 
                 # 缓存 profiled_alpha（一次性，首次收到后不再更新）
                 profiled_alpha = message.get('profiled_alpha')
