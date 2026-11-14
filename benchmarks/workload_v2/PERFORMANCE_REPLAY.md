@@ -76,6 +76,11 @@ python -m benchmarks.workload_v2.performance_replay \
 `token_count` 或 `rwpt`。对比时保持 trace、物理 GPU、pool 和其他资源设置一致。
 beta/w2 是候选配置，不自动搜索，也不声称最优。
 
+可选的启动优化 `--cpu-adapter-cache` 默认关闭；初版只复用 Worker 内的 CPU
+权重准备结果，不合并逻辑 adapter 的 GPU 状态，出错回退旧加载器。
+它已通过 CPU 检查，尚待真实 GPU 启动验收。开关和实际回退情况均记录在结果中；
+启用/回退边界和验证协议见 [CPU_ADAPTER_CACHE.md](CPU_ADAPTER_CACHE.md)。
+
 生命周期：CPU 资产及计划预检、申请既有运行锁、检查端口和 GPU 独占、启动
 fresh server、确认实际配置、确认缓存清空及 Worker 空闲、定时回放、完整响应
 校验、等待新鲜的 Worker/派发账本排空回执、清理自身服务进程组、保存结果。

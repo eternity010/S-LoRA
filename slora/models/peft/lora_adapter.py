@@ -20,7 +20,8 @@ def get_lora_config(lora_dir, dummy):
 class LoraTpPartAdapter:
 
     def __init__(self, tp_rank, world_size, lora_dir, network_config,
-                 swap=False, dummy=False, no_lora_swap=False, prefetch_stream=None):
+                 swap=False, dummy=False, no_lora_swap=False, prefetch_stream=None,
+                 cpu_cache=None):
         assert world_size == 1
         self.tp_rank_ = tp_rank
         self.world_size_ = world_size
@@ -41,8 +42,14 @@ class LoraTpPartAdapter:
 
         self.prefetch_stream = prefetch_stream
 
-        load_hf_weights("fp16", lora_dir, transformer_layer_list=self.layers,
-                        swap=swap, dummy=dummy)
+        def original_load():
+            load_hf_weights("fp16", lora_dir, transformer_layer_list=self.layers,
+                            swap=swap, dummy=dummy)
+
+        if cpu_cache is None or not swap or dummy or no_lora_swap:
+            original_load()
+        else:
+            cpu_cache.load_into(self, lora_dir, original_load)
 
 
     def is_on_gpu(self,):

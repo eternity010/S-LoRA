@@ -109,6 +109,9 @@ def check_snapshot(stats, config, plan, run_id, barrier_wall, *, expected_count,
     if epoch is not None:
         require(snapshot['routing_epoch'] == epoch and snapshot['router_pid'] == router_pid,
                 'Router restarted or was replaced during measurement')
+    cache_requested = plan.get('startup', {}).get('cpu_adapter_cache', False)
+    require(snapshot.get('cpu_adapter_cache_requested', False) is cache_requested,
+            'Server CPU adapter cache option differs')
     require(stats.get('routing_strategy') == config.routing_strategy
             and stats.get('num_workers') == config.num_workers
             and stats.get('gpu_ids') == [int(gpu) for gpu in config.gpu_ids.split(',')], 'Server topology differs')
@@ -142,6 +145,14 @@ def check_snapshot(stats, config, plan, run_id, barrier_wall, *, expected_count,
     if set(workers) != {str(i) for i in range(config.num_workers)}:
         raise SnapshotPending('Missing Worker receipts')
     for worker in workers.values():
+        if cache_requested:
+            startup = worker.get('adapter_startup')
+            if not isinstance(startup, dict):
+                raise SnapshotPending('Missing Worker adapter startup receipt')
+            require(startup.get('requested') is True, 'Worker CPU cache option differs')
+            require(all(finite(startup.get(key)) and startup[key] >= 0
+                        for key in ('base_load_s', 'adapter_load_s')), 'Invalid Worker startup timings')
+            require(startup.get('registered_adapters') == len(aliases), 'Worker startup adapter count differs')
         if worker.get('profiled_rank_beta') is None:
             raise SnapshotPending('Missing Worker beta metadata')
         require(worker['profiled_rank_beta'] == config.profiled_rank_beta, 'Worker beta differs from Router beta')
@@ -288,6 +299,8 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
         'slora/server/api_server.py', 'slora/server/router/worker_state_reporter.py',
         'slora/server/router/gpu_worker.py', 'slora/server/router/req_queue.py',
         'slora/server/router/dispatch_tracker.py', 'slora/server/router/model_infer/model_rpc.py',
+        'slora/models/peft/lora_adapter.py', 'slora/models/peft/cpu_adapter_cache.py',
+        'slora/models/peft/layer_weights/hf_load_utils.py', 'slora/models/peft/layer_weights/lora_layer_weight.py',
         'slora/models/peft/lora_unordered_batch_infer.py',
         'slora/models/peft/triton_kernel/lora/lora_prefill.py'}
     packages = {}
@@ -299,6 +312,7 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
     manifest = dict(run_id=run_id, created_at=utc_now(), python=sys.executable, packages=packages,
                     git=git_identity(),
                     plan=plan, protocol='managed-performance-v1', cache_protocol='fresh-server-cold-adapter-cache',
+                    startup=plan.get('startup', {}),
                     measured_logs=dict(debug=False, validation=False, routing_decisions=False),
                     source_sha256={name: sha256(ROOT / name) for name in sorted(sources)},
                     gpu_observation=dict(interval_s=gpu_poll_interval, scope='sampled, not a GPU reservation'),
@@ -312,6 +326,7 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
     environment = dict(SLORA_REAL_MODEL=plan['base_model'],
         SLORA_REAL_ADAPTER_DIRS=':'.join(plan['adapter_sources'][rank] for rank in RANKS),
         SLORA_PERFORMANCE_RUN_ID=run_id, TOKENIZERS_PARALLELISM='false', DEBUG='0',
+        SLORA_CPU_ADAPTER_CACHE='1' if plan.get('startup', {}).get('cpu_adapter_cache', False) else '0',
         PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ.get('PATH', ''),
         PYTHONPATH=str(ROOT) + (os.pathsep + os.environ['PYTHONPATH'] if os.environ.get('PYTHONPATH') else ''),
         SLORA_VALIDATION_DIR=None, SLORA_ROUTING_DEBUG_FILE=None, SLORA_CACHE_VALIDATION=None)
@@ -400,6 +415,11 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                        worker_request_counts=after['worker_request_counts'],
                        metric_definitions=dict(client_summary['metric_definitions'],
                            cache_hit_rate='hits/(hits+misses), unknown observations excluded; null if denominator is zero'))
+        if plan.get('startup', {}).get('cpu_adapter_cache', False):
+            summary['adapter_startup'] = {key:value['adapter_startup']
+                for key,value in after['performance_snapshot']['workers'].items()}
+            summary['cpu_cache_fallback_workers'] = [key for key,value in summary['adapter_startup'].items()
+                if value.get('disabled_after_error') or value.get('supported') is False]
     except (RunInterrupted, KeyboardInterrupt, asyncio.CancelledError) as error:
         signal_number = signal_number or getattr(error, 'signum', signal.SIGINT)
         summary.update(status='interrupted', validation_status='incomplete')

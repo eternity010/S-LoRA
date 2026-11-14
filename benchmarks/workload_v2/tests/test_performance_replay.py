@@ -34,12 +34,25 @@ def test_prepare_rejects_invalid_options(assets, options):
 
 
 @pytest.mark.parametrize('options', [dict(beta=.00845), dict(w2=.5), dict(routing_strategy='round-robin'),
-                                    dict(load_metric='token_count_active')])
+                                    dict(load_metric='token_count_active'), dict(cpu_adapter_cache=True)])
 def test_method_options_change_identity_not_the_requests(assets, options):
     _, first, _ = perf.prepare_plan(assets[0], 'trace.jsonl', tokenizer=Tokenizer())
     _, other, _ = perf.prepare_plan(assets[0], 'trace.jsonl', tokenizer=Tokenizer(), **options)
     assert first['requests'] == other['requests']
     assert first['input_fingerprint'] != other['input_fingerprint']
+
+
+def test_cpu_cache_switch_is_default_off_and_sealed_in_identity(assets):
+    _, plan, _ = perf.prepare_plan(assets[0], 'trace.jsonl', tokenizer=Tokenizer())
+    assert plan['startup'] == {'cpu_adapter_cache':False}
+    plan['startup']['cpu_adapter_cache'] = True
+    with pytest.raises(ValueError, match='identity changed'):
+        perf.validate_plan(plan)
+
+
+def test_cpu_cache_switch_must_be_boolean(assets):
+    with pytest.raises(ValueError, match='boolean'):
+        perf.prepare_plan(assets[0], 'trace.jsonl', tokenizer=Tokenizer(), cpu_adapter_cache=1)
 
 
 def test_identity_mutation_is_detected(assets):

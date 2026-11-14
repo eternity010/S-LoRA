@@ -1378,13 +1378,15 @@ class DataParallelRouterManager:
                 issued_dispatch_seq=self._dispatch_tracker.issued[worker_id] if aware else None,
                 ack_dispatch_seq=state.ack_dispatch_seq if aware else None,
                 routing_epoch=state.routing_epoch if aware else None,
-                profiled_rank_beta=getattr(self, '_performance_worker_betas', {}).get(worker_id))
+                profiled_rank_beta=getattr(self, '_performance_worker_betas', {}).get(worker_id),
+                adapter_startup=getattr(self, '_performance_adapter_startups', {}).get(worker_id))
         return dict(version=1, run_id=run_id, router_pid=os.getpid(), routing_epoch=self._routing_epoch,
                     model_dir=os.path.realpath(self.args.model_dir),
                     registered_adapters_sha256=hashlib.sha256(json.dumps(
                         [os.path.realpath(path) for path in self.args.lora_dirs], sort_keys=True).encode()).hexdigest(),
                     registered_adapter_count=len(self.args.lora_dirs),
                     num_token=self.args.max_total_token_num, max_lora_ratio=self.args.max_lora_ratio,
+                    cpu_adapter_cache_requested=os.environ.get('SLORA_CPU_ADAPTER_CACHE') == '1',
                     serving_limits={key: getattr(self.args, key, None) for key in (
                         'batch_max_tokens', 'max_req_input_len', 'max_req_total_len', 'running_max_req_size')},
                     replication_enabled=getattr(self.args, 'enable_replication', False),
@@ -1896,6 +1898,10 @@ class DataParallelRouterManager:
                     if not hasattr(self, '_performance_worker_betas'):
                         self._performance_worker_betas = {}
                     self._performance_worker_betas[worker_id] = message.get('profiled_rank_beta')
+                    if isinstance(message.get('adapter_startup'), dict):
+                        if not hasattr(self, '_performance_adapter_startups'):
+                            self._performance_adapter_startups = {}
+                        self._performance_adapter_startups[worker_id] = message['adapter_startup']
                 
                 # 缓存 profiled_alpha（一次性，首次收到后不再更新）
                 profiled_alpha = message.get('profiled_alpha')

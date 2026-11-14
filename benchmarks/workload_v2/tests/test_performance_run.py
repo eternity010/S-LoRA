@@ -39,6 +39,11 @@ def stats_for(config, plan, run_id, count=0):
                   pending_dispatch_count=0, uncertain_dispatch_count=0,
                   issued_dispatch_seq=5 if aware else None, ack_dispatch_seq=4 if aware else None,
                   routing_epoch='epoch' if aware else None, profiled_rank_beta=config.profiled_rank_beta)
+    cache_requested = plan.get('startup', {}).get('cpu_adapter_cache', False)
+    if cache_requested:
+        worker['adapter_startup'] = dict(requested=True, supported=True, disabled_after_error=False,
+            hits=len(aliases)-3, misses=3, legacy_loads=3, unique_templates=3, fallbacks=0,
+            base_load_s=1, adapter_load_s=2, registered_adapters=len(aliases))
     return dict(timestamp=now, routing_strategy=config.routing_strategy, num_workers=config.num_workers,
                 gpu_ids=[int(gpu) for gpu in config.gpu_ids.split(',')], total_requests=count, failed_requests=0,
                 cache_hits=count, cache_misses=0, cache_unknowns=0,
@@ -47,6 +52,7 @@ def stats_for(config, plan, run_id, count=0):
                     model_dir=plan['base_model'], registered_adapters_sha256=perf.json_digest(aliases),
                     registered_adapter_count=len(aliases), num_token=config.num_token,
                     max_lora_ratio=config.max_lora_ratio, replication_enabled=False,
+                    cpu_adapter_cache_requested=cache_requested,
                     routing=dict(w1=config.routing_w1, w2=config.routing_w2, w3=config.routing_w3,
                                  load_metric=config.load_metric, profiled_rank_beta=config.profiled_rank_beta),
                     workers={str(i): copy.deepcopy(worker) for i in range(config.num_workers)}))
@@ -137,6 +143,8 @@ class FakeRunner:
         assert os.environ['SLORA_REAL_MODEL'] == self.plan['base_model']
         assert os.environ['DEBUG'] == '0' and 'SLORA_VALIDATION_DIR' not in os.environ
         assert self.kwargs['debug'] is False and self.kwargs['validation_log'] is False
+        assert os.environ['SLORA_CPU_ADAPTER_CACHE'] == (
+            '1' if self.plan.get('startup', {}).get('cpu_adapter_cache', False) else '0')
 
     def _stop_server(self):
         self.stopped = True
@@ -320,6 +328,58 @@ def test_existing_port_is_refused_without_touching_listener():
         assert listener.fileno() >= 0
 
 
+def enable_cpu_cache(lifecycle):
+    _, plan, _, _ = lifecycle
+    plan['startup']['cpu_adapter_cache'] = True
+    plan['input_fingerprint'] = perf.json_digest(plan['identity'])
+
+
+def test_opt_in_reaches_server_and_saves_actual_startup_receipts(lifecycle, tmp_path):
+    enable_cpu_cache(lifecycle)
+    summary, code = execute(lifecycle, tmp_path/'cached')
+    assert code == 0 and summary['performance_result']
+    assert summary['adapter_startup']['0']['hits'] > 0
+    assert summary['cpu_cache_fallback_workers'] == []
+    manifest = json.loads((tmp_path/'cached/manifest.json').read_text())
+    assert manifest['startup'] == {'cpu_adapter_cache':True}
+
+
+def test_cache_fallback_is_visible_in_completed_result(lifecycle, tmp_path, monkeypatch):
+    enable_cpu_cache(lifecycle)
+    checker = managed.wait_snapshot
+    def receipt(*args, **kwargs):
+        stats = checker(*args, **kwargs)
+        stats['performance_snapshot']['workers']['0']['adapter_startup']['disabled_after_error'] = True
+        return stats
+    monkeypatch.setattr(managed, 'wait_snapshot', receipt)
+    summary, code = execute(lifecycle, tmp_path/'fallback')
+    assert code == 0 and summary['cpu_cache_fallback_workers'] == ['0']
+
+
+def test_default_run_overrides_inherited_cache_option_and_restores_it(lifecycle, tmp_path, monkeypatch):
+    monkeypatch.setenv('SLORA_CPU_ADAPTER_CACHE', '1')
+    summary, code = execute(lifecycle, tmp_path/'uncached')
+    assert code == 0 and 'adapter_startup' not in summary
+    assert os.environ['SLORA_CPU_ADAPTER_CACHE'] == '1'
+
+
+def test_wrong_cpu_cache_server_option_is_rejected(prepared):
+    config, plan, _ = prepared
+    stats = stats_for(config, plan, 'run')
+    stats['performance_snapshot']['cpu_adapter_cache_requested'] = True
+    with pytest.raises(ValueError, match='CPU adapter cache option differs'):
+        managed.check_snapshot(stats, config, plan, 'run', stats['timestamp']-.1, expected_count=0)
+
+
+def test_enabled_cache_requires_worker_startup_receipt(lifecycle):
+    enable_cpu_cache(lifecycle)
+    config, plan, _, _ = lifecycle
+    stats = stats_for(config, plan, 'run')
+    stats['performance_snapshot']['workers']['0'].pop('adapter_startup')
+    with pytest.raises(managed.SnapshotPending, match='startup receipt'):
+        managed.check_snapshot(stats, config, plan, 'run', stats['timestamp']-.1, expected_count=0)
+
+
 @pytest.mark.parametrize('foreign_gpu,should_fail', [('GPU-a', True), ('GPU-c', False)])
 def test_gpu_observation_only_rejects_selected_foreign_processes(monkeypatch, foreign_gpu, should_fail):
     outputs = iter(['0, GPU-a, L40, 49140, 535\n1, GPU-b, L40, 49140, 535\n2, GPU-c, L40, 49140, 535\n',
@@ -451,10 +511,12 @@ def test_worker_beta_receipt_comes_from_actual_report(manager, monkeypatch):
     monkeypatch.setenv('SLORA_PERFORMANCE_RUN_ID', 'test-run')
     manager.state_receiver = SimpleNamespace(recv_json=AsyncMock(side_effect=[
         dict(type='worker_state', worker_id=0, report_seq=1, routing_epoch='epoch', ack_dispatch_seq=0,
-             cache_state_valid=True, profiled_rank_beta=.0123), asyncio.CancelledError()]))
+             cache_state_valid=True, profiled_rank_beta=.0123,
+             adapter_startup=dict(requested=True, hits=99)), asyncio.CancelledError()]))
 
     async def scenario():
         await manager._process_worker_states()
 
     asyncio.run(scenario())
     assert manager._performance_worker_betas[0] == .0123
+    assert manager._performance_snapshot('run')['workers']['0']['adapter_startup']['hits'] == 99

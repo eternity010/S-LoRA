@@ -39,7 +39,8 @@ def json_digest(value):
 
 def prepare_plan(dataset, trace_name, gpu_ids='0,1', *, routing_strategy='adapter-aware',
                  load_metric='rwpt_active', beta=0.00954, w1=1.0, w2=0.4, w3=0.0,
-                 num_token=15000, tokenizer=None):
+                 num_token=15000, cpu_adapter_cache=False, tokenizer=None):
+    require(type(cpu_adapter_cache) is bool, 'cpu_adapter_cache must be boolean')
     for name, value in dict(beta=beta, w1=w1, w2=w2, w3=w3).items():
         require(finite(value) and value >= 0, f'{name} must be finite and nonnegative')
     require(type(num_token) is int and num_token > 0, 'num_token must be a positive integer')
@@ -60,13 +61,14 @@ def prepare_plan(dataset, trace_name, gpu_ids='0,1', *, routing_strategy='adapte
                'benchmarks/workload_v2/functional_replay.py', 'benchmarks/workload_v2/common.py',
                'benchmarks/routing_experiment/config.py', 'benchmarks/routing_experiment/inference_smoke.py',
                'benchmarks/rank_profile/check_adapter.py']
+    startup = dict(cpu_adapter_cache=cpu_adapter_cache)
     identity = dict(manifest_sha256=plan['manifest_sha256'], trace_sha256=plan['trace_sha256'],
                     catalog_sha256=plan['catalog_sha256'], config=asdict(config), protocol=PROTOCOL,
                     tokenizer=manifest['tokenizer'], adapter_checks=manifest['adapter_checks'],
-                    request_plan_sha256=json_digest(plan['requests']),
+                    request_plan_sha256=json_digest(plan['requests']), startup=startup,
                     client_source_sha256={name: sha256(root / name) for name in sources})
     plan.update(protocol=PROTOCOL, stage=STAGE, performance_result=False, planned_full_trace=True,
-                cpu_preflight_passed=True, validation_log_required=False, identity=identity,
+                cpu_preflight_passed=True, validation_log_required=False, identity=identity, startup=startup,
                 request_plan_sha256=identity['request_plan_sha256'], input_fingerprint=json_digest(identity))
     validate_plan(plan)
     return config, plan, tokenizer
@@ -80,6 +82,9 @@ def validate_plan(plan):
     if 'identity' in plan:
         require(plan['identity']['request_plan_sha256'] == plan['request_plan_sha256']
                 and plan.get('input_fingerprint') == json_digest(plan['identity']), 'Input identity changed')
+        require(plan.get('startup', {}) == plan['identity'].get('startup', {}), 'Startup identity changed')
+    require(type(plan.get('startup', {}).get('cpu_adapter_cache', False)) is bool,
+            'cpu_adapter_cache must be boolean')
     duration = trace['duration_s']
     require(finite(duration) and duration > 0 and len(rows) == trace['requests'] > 0,
             'Invalid replay window or request count')
@@ -297,6 +302,8 @@ def main(argv=None):
     parser.add_argument('--w2', type=float, default=0.4)
     parser.add_argument('--w3', type=float, default=0.0)
     parser.add_argument('--num-token', type=int, default=15000)
+    parser.add_argument('--cpu-adapter-cache', action='store_true',
+                        help='Experimental CPU weight preparation reuse; default off, falls back on cache errors')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--dry-run', action='store_true', help='CPU preflight only; no server or GPU calls')
     mode.add_argument('--run', action='store_true', help='Launch a fresh exclusive-GPU performance run')
@@ -312,7 +319,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     config, plan, tokenizer = prepare_plan(args.dataset, args.trace, args.gpu_ids,
         routing_strategy=args.routing_strategy, load_metric=args.load_metric, beta=args.beta,
-        w1=args.w1, w2=args.w2, w3=args.w3, num_token=args.num_token)
+        w1=args.w1, w2=args.w2, w3=args.w3, num_token=args.num_token,
+        cpu_adapter_cache=args.cpu_adapter_cache)
     if args.run:
         from .performance_run import run
         _, exit_code = run(config, plan, tokenizer, output_dir=args.output_dir, output_root=args.output_root,
@@ -321,7 +329,7 @@ def main(argv=None):
             gpu_poll_interval=args.gpu_poll_interval)
         return exit_code
     print(json.dumps(dict(status='cpu_preflight_passed', stage=STAGE, config=asdict(config),
-                          trace=plan['trace'], input_lengths_checked=plan['input_lengths_checked'],
+                          trace=plan['trace'], startup=plan['startup'], input_lengths_checked=plan['input_lengths_checked'],
                           input_fingerprint=plan['input_fingerprint'], performance_result=False,
                           server_started=False, gpu_environment_checked=False,
                           dataset_registered_automatically=False), indent=2, allow_nan=False))

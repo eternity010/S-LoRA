@@ -1,4 +1,6 @@
 import asyncio
+import json
+import os
 import numpy as np
 import rpyc
 import torch
@@ -58,6 +60,7 @@ class ModelRpcServer(rpyc.Service):
 
         model_cfg = get_model_config(weight_dir, dummy=input_params.dummy)
 
+        base_load_start = time.perf_counter()
         try:
             self.model_type = model_cfg["model_type"]
             if self.model_type == "llama":
@@ -81,17 +84,32 @@ class ModelRpcServer(rpyc.Service):
             print("load model error:", str(e), e, type(e))
             raise e
 
+        base_load_s = time.perf_counter() - base_load_start
         ''' init adapters '''
         # TODO support TP for adapters
         # print("adapter_dirs", adapter_dirs)
         self.adapters = []
         self.adapter_id = {}
+        cpu_cache = None
+        cache_requested = os.environ.get('SLORA_CPU_ADAPTER_CACHE') == '1'
+        supported = (world_size == 1 and input_params.swap and not input_params.dummy
+                     and not input_params.no_lora_swap and not input_params.no_mem_pool
+                     and not input_params.bmm and not getattr(input_params, 'no_lora', False))
+        if cache_requested and supported:
+            from slora.models.peft.cpu_adapter_cache import CPUAdapterCache
+            cpu_cache = CPUAdapterCache()
+        elif cache_requested:
+            print('[CPUAdapterCache] Unsupported execution mode; using original loader', flush=True)
+        adapter_load_start = time.perf_counter()
         for adapter_dir in tqdm(adapter_dirs, desc="load adapters"):
             self.adapter_id[adapter_dir] = len(self.adapters)
+            cache_kwargs = {'cpu_cache': cpu_cache} if cpu_cache is not None else {}
             self.adapters.append(LoraTpPartAdapter(rank_id, world_size, adapter_dir, model_cfg,
                                                    swap=input_params.swap, dummy=input_params.dummy,
                                                    no_lora_swap=input_params.no_lora_swap,
-						   prefetch_stream=prefetch_stream))
+                                                   prefetch_stream=prefetch_stream, **cache_kwargs))
+        adapter_load_s = time.perf_counter() - adapter_load_start
+        print(f'[Startup] base_load_s={base_load_s:.3f}, adapter_load_s={adapter_load_s:.3f}', flush=True)
         self.adapter_id[None] = len(self.adapters)
         self.adapters.append(None)
 
@@ -106,6 +124,12 @@ class ModelRpcServer(rpyc.Service):
         ''' finish init adapters '''
         
         set_random_seed(2147483647)
+        if cache_requested:
+            report = cpu_cache.report() if cpu_cache is not None else dict(requested=True, supported=False)
+            report.update(base_load_s=base_load_s, adapter_load_s=adapter_load_s,
+                          registered_adapters=len(adapter_dirs))
+            print('[CPUAdapterCache] ' + json.dumps(report, sort_keys=True), flush=True)
+            return {'cpu_adapter_cache': report}
         return
 
 
@@ -574,7 +598,7 @@ class ModelRpcClient:
             await ans
             return
         else:
-            return
+            return ans
 
 
     async def load_adapters(self, reqs, prefetch=False):

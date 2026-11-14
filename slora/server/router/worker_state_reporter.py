@@ -269,6 +269,8 @@ class WorkerStateReporter:
             'top_k_rwpt_adapters': [list(t) for t in state.top_k_rwpt_adapters],
         }
         # 静态 profiling 元数据缓存后随每次心跳发送，便于诊断和版本核对。
+        if hasattr(self, '_cached_adapter_startup'):
+            msg['adapter_startup'] = self._cached_adapter_startup
         if hasattr(self, '_cached_profiled_alpha'):
             msg['profiled_alpha'] = self._cached_profiled_alpha
             if hasattr(self, '_cached_profiled_rank_beta'):
@@ -278,6 +280,10 @@ class WorkerStateReporter:
         elif self._state_getter:
             try:
                 raw = self._state_getter()
+                startup = raw.get('adapter_startup')
+                if isinstance(startup, dict):
+                    self._cached_adapter_startup = dict(startup)
+                    msg['adapter_startup'] = self._cached_adapter_startup
                 alpha = raw.get('profiled_alpha')
                 if alpha is not None:
                     self._cached_profiled_alpha = alpha

@@ -347,6 +347,7 @@ class GPUWorker:
             'pool_used_ratio': pool_used_ratio,
             'profiled_alpha': self._profiled_alpha,
             'profiled_rank_beta': self._profiled_rank_beta,
+            'adapter_startup': getattr(self, '_adapter_startup', None),
             'hidden_dim': self._hidden_dim,
             'top_k_rwpt_adapters': self._compute_top_k_rwpt_adapters(),
         }
@@ -1065,10 +1066,11 @@ class GPUWorker:
             
             print(f"[Worker {self.worker_id}] Step 3/3: Loading model weights...")
             model_load_start = time.time()
+            self._adapter_startup = None
             
             # 初始化模型（加载权重）
             # 传递必要的参数给 RPC 服务器
-            await self.model_rpc.init_model(
+            initialization = await self.model_rpc.init_model(
                 rank_id=0,  # 单 GPU 模式，rank 始终为 0
                 world_size=1,  # 单 GPU 模式
                 weight_dir=self.args.model_dir,
@@ -1079,6 +1081,8 @@ class GPUWorker:
                 input_params=input_params,  # 传递 InputParams 对象
                 prefetch_stream=None  # 数据并行模式不使用 prefetch
             )
+            if isinstance(initialization, dict) and isinstance(initialization.get('cpu_adapter_cache'), dict):
+                self._adapter_startup = initialization['cpu_adapter_cache']
             
             model_load_time = time.time() - model_load_start
             total_time = time.time() - start_time
