@@ -105,6 +105,25 @@ def validate_plan(plan):
                 and isinstance(row['adapter_dir'], str) and row['adapter_dir'], 'Invalid adapter identity')
 
 
+def prepare_w2_sweep(config, plan, values):
+    """Derive trial identities while keeping requests, beta and resources fixed."""
+    validate_plan(plan)
+    require(config.routing_strategy == 'adapter-aware', 'w2 sweeps require adapter-aware routing')
+    require(plan['identity']['config'] == asdict(config), 'Config differs from CPU plan')
+    require(len(values) >= 2 and all(finite(v) and v >= 0 for v in values),
+            'Provide at least two finite nonnegative w2 values')
+    require(len(set(values)) == len(values), 'Duplicate w2 values; repeat a sweep as a separate batch')
+    trials = []
+    for value in values:
+        selected = replace(config, routing_w2=value)
+        selected.validate()
+        identity = dict(plan['identity'], config=asdict(selected))
+        trial = dict(plan, identity=identity, input_fingerprint=json_digest(identity))
+        validate_plan(trial)
+        trials.append((selected, trial))
+    return trials
+
+
 def check_event(event, index, output_len, vocab_size=32000):
     require(isinstance(event, dict) and isinstance(event.get('token'), dict), 'Malformed token event')
     token, finished = event['token'], event.get('finished')
@@ -299,7 +318,10 @@ def main(argv=None):
                         default='rwpt_active')
     parser.add_argument('--beta', type=float, default=0.00954)
     parser.add_argument('--w1', type=float, default=1.0)
-    parser.add_argument('--w2', type=float, default=0.4)
+    weights = parser.add_mutually_exclusive_group()
+    weights.add_argument('--w2', type=float, default=0.4)
+    weights.add_argument('--w2-values', type=float, nargs='+',
+                         help='Sequential w2 trials on one server; reset stats/cache between trials')
     parser.add_argument('--w3', type=float, default=0.0)
     parser.add_argument('--num-token', type=int, default=15000)
     parser.add_argument('--cpu-adapter-cache', action='store_true',
@@ -319,20 +341,29 @@ def main(argv=None):
     args = parser.parse_args(argv)
     config, plan, tokenizer = prepare_plan(args.dataset, args.trace, args.gpu_ids,
         routing_strategy=args.routing_strategy, load_metric=args.load_metric, beta=args.beta,
-        w1=args.w1, w2=args.w2, w3=args.w3, num_token=args.num_token,
+        w1=args.w1, w2=args.w2_values[0] if args.w2_values else args.w2,
+        w3=args.w3, num_token=args.num_token,
         cpu_adapter_cache=args.cpu_adapter_cache)
+    trials = prepare_w2_sweep(config, plan, args.w2_values) if args.w2_values else None
     if args.run:
         from .performance_run import run
         _, exit_code = run(config, plan, tokenizer, output_dir=args.output_dir, output_root=args.output_root,
             host=args.host, port=args.port, startup_timeout=args.startup_timeout,
             request_timeout=args.request_timeout, drain_timeout=args.drain_timeout,
-            gpu_poll_interval=args.gpu_poll_interval)
+            gpu_poll_interval=args.gpu_poll_interval,
+            **({'w2_values': args.w2_values} if trials is not None else {}))
         return exit_code
-    print(json.dumps(dict(status='cpu_preflight_passed', stage=STAGE, config=asdict(config),
+    report = dict(status='cpu_preflight_passed', stage=STAGE, config=asdict(config),
                           trace=plan['trace'], startup=plan['startup'], input_lengths_checked=plan['input_lengths_checked'],
                           input_fingerprint=plan['input_fingerprint'], performance_result=False,
                           server_started=False, gpu_environment_checked=False,
-                          dataset_registered_automatically=False), indent=2, allow_nan=False))
+                          dataset_registered_automatically=False)
+    if trials is not None:
+        report['w2_sweep'] = dict(protocol='managed-w2-sweep-v1',
+            cache_protocol='reused-server-reset-adapter-cache',
+            trials=[dict(w2=c.routing_w2, input_fingerprint=p['input_fingerprint'],
+                         request_plan_sha256=p['request_plan_sha256']) for c, p in trials])
+    print(json.dumps(report, indent=2, allow_nan=False))
     return 0
 
 

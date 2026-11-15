@@ -17,7 +17,8 @@ import time
 from uuid import uuid4
 
 from .common import RANKS, sha256
-from .performance_replay import finite, json_digest, replay_requests, require, summarize, validate_plan
+from .performance_replay import (finite, json_digest, prepare_w2_sweep, replay_requests,
+                                 require, summarize, validate_plan)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -86,6 +87,8 @@ def check_port(host, port):
     require(host in ('127.0.0.1', 'localhost') and type(port) is int and 1024 <= port <= 65535,
             'Managed runs require a localhost unprivileged port')
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        # Match the HTTP server's reuse policy without rejecting its old TIME_WAIT sockets.
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(('127.0.0.1', port))
 
 
@@ -276,7 +279,7 @@ async def monitored_replay(runner, plan, records, observer, request_timeout, int
 def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_ROOT,
         host='127.0.0.1', port=38000, startup_timeout=4200, request_timeout=600,
         drain_timeout=60, gpu_poll_interval=5, runner_factory=None, observer_factory=None,
-        port_checker=check_port):
+        port_checker=check_port, w2_values=None):
     from ..routing_experiment.runner import ExperimentRunner
 
     validate_plan(plan)
@@ -286,6 +289,9 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
     require(plan['identity']['config'] == asdict(config), 'Config differs from CPU plan')
     require(config.allow_shared_gpu is False and config.enable_replication is False,
             'Performance runs require exclusive GPUs and replication disabled')
+    variants = prepare_w2_sweep(config, plan, w2_values) if w2_values is not None else [(config, plan)]
+    sweeping = w2_values is not None
+    config, plan = variants[0]
     for name, value in dict(startup_timeout=startup_timeout, request_timeout=request_timeout,
                             drain_timeout=drain_timeout, gpu_poll_interval=gpu_poll_interval).items():
         require(finite(value) and value > 0, name + ' must be finite and positive')
@@ -317,8 +323,31 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                     source_sha256={name: sha256(ROOT / name) for name in sorted(sources)},
                     gpu_observation=dict(interval_s=gpu_poll_interval, scope='sampled, not a GPU reservation'),
                     database_registration=False, result_authority='summary.json')
+    if sweeping:
+        manifest.update(protocol='managed-w2-sweep-v1', cache_protocol='reused-server-reset-adapter-cache',
+                        w2_values=list(w2_values))
     summary = dict(run_id=run_id, status='running', phase='preparing', errors=[],
                    performance_result=False, cleanup_confirmed=False)
+    trials = []
+    for index, (selected, selected_plan) in enumerate(variants):
+        trial_id = 'run-' + uuid4().hex if sweeping else run_id
+        trial_output = output / 'trials' / trial_id if sweeping else output
+        trial_manifest, trial_summary = manifest, summary
+        if sweeping:
+            trial_output.mkdir(parents=True, exist_ok=False)
+            trial_manifest = dict(manifest, run_id=trial_id, server_run_id=run_id,
+                plan=selected_plan, trial_index=index, result_authority='../../summary.json',
+                shared_server_manifest='../../manifest.json', shared_server_log='../../server_log.txt')
+            trial_summary = dict(run_id=trial_id, status='planned', phase='pending', errors=[],
+                performance_result=False, cleanup_confirmed=False, server_run_id=run_id)
+            atomic_write(trial_output / 'manifest.json', trial_manifest)
+            atomic_write(trial_output / 'summary.json', trial_summary)
+        trials.append(dict(config=selected, plan=selected_plan, output=trial_output,
+                           manifest=trial_manifest, summary=trial_summary, records=[], receipts={},
+                           measured=None, gpu_start=0, gpu_end=0))
+    if sweeping:
+        manifest['trials'] = [dict(run_id=t['manifest']['run_id'], w2=t['config'].routing_w2,
+            relative_path=t['output'].relative_to(output).as_posix()) for t in trials]
     atomic_write(output / 'manifest.json', manifest)
     atomic_write(output / 'summary.json', summary)
     runner, observer, records, receipts, measured = None, None, [], {}, None
@@ -332,6 +361,7 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
         SLORA_VALIDATION_DIR=None, SLORA_ROUTING_DEBUG_FILE=None, SLORA_CACHE_VALIDATION=None)
     old_environment = {key: os.environ.get(key) for key in environment}
     cleaning, signal_number, active_replay_task = False, None, None
+    current_summary, current_output = summary, output
 
     def interrupted(number, frame):
         nonlocal signal_number
@@ -354,6 +384,14 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
     def checkpoint(phase):
         summary['phase'] = phase
         atomic_write(output / 'summary.json', summary)
+        if sweeping and current_summary is not summary:
+            current_summary['phase'] = phase
+            atomic_write(current_output / 'summary.json', current_summary)
+
+    def fail(status, validation, error):
+        for target in (summary, current_summary) if current_summary is not summary else (summary,):
+            target.update(status=status, validation_status=validation)
+            target['errors'].append(error)
 
     try:
         for key, value in environment.items():
@@ -380,56 +418,91 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                 'Heavy diagnostics unexpectedly enabled')
         observer = (observer_factory or GPUObserver)(config.gpu_ids, runner._server_pgid)
         observer.sample()
-        if config.routing_strategy == 'adapter-aware':
-            require(runner._update_routing_config(w1=config.routing_w1, w2=config.routing_w2,
-                    w3=config.routing_w3, load_metric=config.load_metric, reset_stats=True), 'Routing update not confirmed')
-        require(runner._reset_adapter_cache(), 'Cold-cache reset not confirmed')
-        barrier = time.time()
-        before = wait_snapshot(runner, config, plan, run_id, barrier,
-                               timeout=drain_timeout, expected_count=0, empty_cache=True)
-        identity = before['performance_snapshot']
-        require(str(identity['router_pid']) in runner._get_slora_pids(), 'Receipt is not from an owned router process')
-        receipts['before'] = before
-        checkpoint('replaying')
-        measured = asyncio.run(execute_replay())
-        client_summary = summarize(plan, measured['records'], measured['elapsed_s'], tokenizer)
-        summary['client'] = client_summary
-        require(client_summary['status'] == 'passed', 'Client completeness/protocol/timing checks failed')
-        checkpoint('draining')
-        receipts['after'] = wait_snapshot(runner, config, plan, run_id, time.time(), timeout=drain_timeout,
-            expected_count=len(plan['requests']), epoch=identity['routing_epoch'], router_pid=identity['router_pid'])
-        observer.sample()
-        require(all(sha256(ROOT / name) == digest for name, digest in manifest['source_sha256'].items()),
-                'Source files changed during the run')
-        ending_git = git_identity()
-        require(all(ending_git.get(key) == manifest['git'].get(key)
-                    for key in ('commit', 'tracked_diff_sha256')), 'Git source identity changed during the run')
-        metrics = dict(client_summary['metrics'])
-        after = receipts['after']
-        for name in ('cache_hits', 'cache_misses', 'cache_unknowns'):
-            require(type(after.get(name)) is int and after[name] >= 0, 'Missing/invalid cache observation counts')
-            metrics[name] = after[name]
-        observed = after['cache_hits'] + after['cache_misses']
-        metrics['cache_hit_rate'] = after['cache_hits'] / observed if observed else None
-        summary.update(status='completed', validation_status='passed', metrics=metrics,
-                       worker_request_counts=after['worker_request_counts'],
-                       metric_definitions=dict(client_summary['metric_definitions'],
-                           cache_hit_rate='hits/(hits+misses), unknown observations excluded; null if denominator is zero'))
-        if plan.get('startup', {}).get('cpu_adapter_cache', False):
-            summary['adapter_startup'] = {key:value['adapter_startup']
-                for key,value in after['performance_snapshot']['workers'].items()}
-            summary['cpu_cache_fallback_workers'] = [key for key,value in summary['adapter_startup'].items()
-                if value.get('disabled_after_error') or value.get('supported') is False]
+        previous, session_identity = None, None
+        for index, trial in enumerate(trials):
+            config, plan = trial['config'], trial['plan']
+            records, receipts, measured = trial['records'], trial['receipts'], None
+            current_summary, current_output = trial['summary'], trial['output']
+            current_summary.update(status='running', phase='preparing', trial_started_at=utc_now())
+            trial['gpu_start'] = len(observer.samples)
+            trial['gpu_end'] = None
+            if sweeping:
+                summary.update(active_trial=current_summary['run_id'], active_w2=config.routing_w2)
+                print(f'w2 trial {index + 1}/{len(trials)}: w2={config.routing_w2}, '
+                      f'results={current_output}', flush=True)
+            checkpoint('preparing_trial')
+            observer.sample()
+            if previous is not None:
+                # Verify the old counters and old weights before resetting either one.
+                wait_snapshot(runner, previous['config'], previous['plan'], run_id, time.time(),
+                    timeout=drain_timeout, expected_count=len(previous['plan']['requests']),
+                    epoch=session_identity['routing_epoch'], router_pid=session_identity['router_pid'])
+            if config.routing_strategy == 'adapter-aware':
+                require(runner._update_routing_config(w1=config.routing_w1, w2=config.routing_w2,
+                        w3=config.routing_w3, load_metric=config.load_metric, reset_stats=True),
+                        'Routing update not confirmed')
+            require(runner._reset_adapter_cache(), 'Cold-cache reset not confirmed')
+            barrier = time.time()
+            before = wait_snapshot(runner, config, plan, run_id, barrier,
+                timeout=drain_timeout, expected_count=0, empty_cache=True,
+                **(dict(epoch=session_identity['routing_epoch'], router_pid=session_identity['router_pid'])
+                   if session_identity is not None else {}))
+            require(all(before.get(name) == 0 for name in ('cache_hits', 'cache_misses', 'cache_unknowns')),
+                    'Cache observation counters were not reset')
+            identity = before['performance_snapshot']
+            require(str(identity['router_pid']) in runner._get_slora_pids(),
+                    'Receipt is not from an owned router process')
+            session_identity = identity
+            receipts['before'] = before
+            checkpoint('replaying')
+            measured = asyncio.run(execute_replay())
+            trial['measured'] = measured
+            client_summary = summarize(plan, measured['records'], measured['elapsed_s'], tokenizer)
+            current_summary['client'] = client_summary
+            require(client_summary['status'] == 'passed', 'Client completeness/protocol/timing checks failed')
+            checkpoint('draining')
+            receipts['after'] = wait_snapshot(runner, config, plan, run_id, time.time(), timeout=drain_timeout,
+                expected_count=len(plan['requests']), epoch=identity['routing_epoch'], router_pid=identity['router_pid'])
+            observer.sample()
+            trial['gpu_end'] = len(observer.samples)
+            require(all(sha256(ROOT / name) == digest for name, digest in manifest['source_sha256'].items()),
+                    'Source files changed during the run')
+            ending_git = git_identity()
+            require(all(ending_git.get(key) == manifest['git'].get(key)
+                        for key in ('commit', 'tracked_diff_sha256')), 'Git source identity changed during the run')
+            metrics = dict(client_summary['metrics'])
+            after = receipts['after']
+            for name in ('cache_hits', 'cache_misses', 'cache_unknowns'):
+                require(type(after.get(name)) is int and after[name] >= 0, 'Missing/invalid cache observation counts')
+                metrics[name] = after[name]
+            require(sum(metrics[name] for name in ('cache_hits', 'cache_misses', 'cache_unknowns'))
+                    == len(plan['requests']), 'Cache observations do not cover this trial')
+            observed = after['cache_hits'] + after['cache_misses']
+            metrics['cache_hit_rate'] = after['cache_hits'] / observed if observed else None
+            current_summary.update(status='completed', validation_status='passed', metrics=metrics,
+                worker_request_counts=after['worker_request_counts'], measured_finished_at=utc_now(),
+                metric_definitions=dict(client_summary['metric_definitions'],
+                    cache_hit_rate='hits/(hits+misses), unknown observations excluded; null if denominator is zero'))
+            if plan.get('startup', {}).get('cpu_adapter_cache', False):
+                current_summary['adapter_startup'] = {key:value['adapter_startup']
+                    for key,value in after['performance_snapshot']['workers'].items()}
+                current_summary['cpu_cache_fallback_workers'] = [key for key,value in current_summary['adapter_startup'].items()
+                    if value.get('disabled_after_error') or value.get('supported') is False]
+            if sweeping:
+                # Preserve evidence now, but only the final cleaned batch can validate a trial.
+                atomic_write(current_output / 'request_records.jsonl',
+                             sorted(records, key=lambda r: r['trace_req_id']), jsonl=True)
+                atomic_write(current_output / 'server_receipts.json', receipts)
+                atomic_write(current_output / 'summary.json', current_summary)
+            previous = trial
+        summary.update(status='completed', validation_status='passed')
     except (RunInterrupted, KeyboardInterrupt, asyncio.CancelledError) as error:
         signal_number = signal_number or getattr(error, 'signum', signal.SIGINT)
-        summary.update(status='interrupted', validation_status='incomplete')
-        summary['errors'].append(str(error) or 'Interrupted')
+        fail('interrupted', 'incomplete', str(error) or 'Interrupted')
     except GPUInterference as error:
-        summary.update(status='invalid', validation_status='failed')
-        summary['errors'].append(str(error))
+        fail('invalid', 'failed', str(error))
     except Exception as error:
-        summary.update(status='failed', validation_status='failed')
-        summary['errors'].append(f'{type(error).__name__}: {error}')
+        fail('failed', 'failed', f'{type(error).__name__}: {error}')
     finally:
         cleaning = True
         if runner is not None:
@@ -452,14 +525,45 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
-        summary.update(finished_at=utc_now(), observed_requests=len(records),
+        summary.update(finished_at=utc_now(), observed_requests=sum(len(t['records']) for t in trials),
                        performance_result=summary['status'] == 'completed' and summary['cleanup_confirmed'])
         manifest['gpu_inventory'] = observer.inventory if observer is not None else []
-        if measured is not None:
+        if measured is not None and not sweeping:
             manifest['replay_start_utc'] = measured['replay_start_utc']
         try:
-            atomic_write(output / 'request_records.jsonl', sorted(records, key=lambda r: r['trace_req_id']), jsonl=True)
-            atomic_write(output / 'server_receipts.json', receipts)
+            if sweeping:
+                manifest['shared_artifacts'] = {
+                    path.relative_to(output).as_posix(): dict(sha256=sha256(path), size_bytes=path.stat().st_size)
+                    for path in [output/'server_log.txt', *sorted((output/'logs').glob('*'))] if path.is_file()}
+                for trial in trials:
+                    child, child_manifest, child_output = trial['summary'], trial['manifest'], trial['output']
+                    child.update(cleanup_confirmed=summary['cleanup_confirmed'], finished_at=summary['finished_at'],
+                        observed_requests=len(trial['records']),
+                        performance_result=summary['performance_result'] and child['status'] == 'completed',
+                        batch_status=summary['status'], batch_errors=list(summary['errors']))
+                    if child['status'] == 'planned':
+                        child.update(status='not_run', validation_status='not_run')
+                    child['phase'] = 'finished'
+                    for key in ('server_process_group', 'gpu_preflight', 'gpu_inventory'):
+                        if key in manifest:
+                            child_manifest[key] = manifest[key]
+                    if trial['measured'] is not None:
+                        child_manifest['replay_start_utc'] = trial['measured']['replay_start_utc']
+                    child_manifest['gpu_sample_range'] = [trial['gpu_start'], trial['gpu_end']]
+                    atomic_write(child_output / 'request_records.jsonl',
+                                 sorted(trial['records'], key=lambda r: r['trace_req_id']), jsonl=True)
+                    atomic_write(child_output / 'server_receipts.json', trial['receipts'])
+                    atomic_write(child_output / 'gpu_observations.json',
+                        observer.samples[trial['gpu_start']:trial['gpu_end']] if observer is not None else [])
+                    atomic_write(child_output / 'manifest.json', child_manifest)
+                    atomic_write(child_output / 'summary.json', child)
+                summary['trials'] = [dict(run_id=t['manifest']['run_id'], w2=t['config'].routing_w2,
+                    status=t['summary']['status'], performance_result=t['summary']['performance_result'],
+                    metrics=t['summary'].get('metrics', {}),
+                    relative_path=t['output'].relative_to(output).as_posix()) for t in trials]
+            else:
+                atomic_write(output / 'request_records.jsonl', sorted(records, key=lambda r: r['trace_req_id']), jsonl=True)
+                atomic_write(output / 'server_receipts.json', receipts)
             atomic_write(output / 'gpu_observations.json', observer.samples if observer is not None else [])
             atomic_write(output / 'manifest.json', manifest)
             summary['phase'] = 'finished'

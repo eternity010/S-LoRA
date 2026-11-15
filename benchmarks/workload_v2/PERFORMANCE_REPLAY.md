@@ -2,7 +2,9 @@
 
 日期：2026-11-11。客户端为 `performance_replay.py`，完整运行器为
 `performance_run.py`，协议为 `managed-performance-v1`。
-**完整运行器已完成 CPU 验收，真实 GPU 端到端验收仍待进行。**
+单轮完整运行器已通过 L40 真实 GPU 回放验收。
+2026-11-15 新增 `--w2-values` 单次启动、多轮热更新入口，CPU 验收通过，
+真实 GPU 连续轮次验收仍待进行，见 [W2_SWEEP.md](W2_SWEEP.md)。
 `--dry-run` 不启动服务或查询 GPU；`--run` 显式启动完整实验。
 预检及底层客户端摘要仍标记 `performance_result=false`；完整轮次是否有效以
 运行目录的顶层 `summary.json` 为准。不关联数据库，不修改既有 beta 套件。
@@ -78,7 +80,7 @@ beta/w2 是候选配置，不自动搜索，也不声称最优。
 
 可选的启动优化 `--cpu-adapter-cache` 默认关闭；初版只复用 Worker 内的 CPU
 权重准备结果，不合并逻辑 adapter 的 GPU 状态，出错回退旧加载器。
-它已通过 CPU 检查，尚待真实 GPU 启动验收。开关和实际回退情况均记录在结果中；
+它已通过当前双 L40 配置的真实 GPU 启动与回放验收。开关和实际回退情况均记录在结果中；
 启用/回退边界和验证协议见 [CPU_ADAPTER_CACHE.md](CPU_ADAPTER_CACHE.md)。
 
 生命周期：CPU 资产及计划预检、申请既有运行锁、检查端口和 GPU 独占、启动
@@ -166,7 +168,8 @@ HTTP 失败、截断、解码错误、漏失/重复请求和异常计时都会�
 请求数均为 115/756/569。预检以异常哨兵禁止 CUDA 初始化、Runner 实例化和
 HTTP ClientSession 创建，前后 `torch.cuda.is_initialized()` 均为 false。
 源 CSV 科学审计复用已有通过报告；本次重查冻结文件、模板与 tokenizer 等身份，
-不重新认证基座全量权重或重复完整 CSV 审计。数据库仍为 81 条数据集、0 条运行。
+不重新认证基座全量权重或重复完整 CSV 审计。当时数据库为 81 条数据集、0 条运行；
+后续已手动登记完成轮次，不代表 Runner 自动入库。
 
 预检记录：
 `/home/hzheng/rankflow-results/cpu-validation/performance-client-20261111T085858Z/preflight_report.json`。
@@ -190,6 +193,6 @@ CUDA_VISIBLE_DEVICES='' python -m pytest -q \
   benchmarks/workload_v2/tests/test_performance_run.py -W error::RuntimeWarning
 ```
 
-真实 GPU 的完整性能轮次仍须独立验收，不能从 CPU 模拟结果推断实际吞吐。
-此前真实 GPU 的功能回放通过不等于本轮完整运行器已通过 GPU 验收。
+上述 CPU 验收本身不能推断真实吞吐；单轮完整入口后续已通过真实 GPU 回放。
+新增 w2 复用入口的 GPU 连续轮次仍须独立验收，不能由单轮结果替代。
 数据库自动关联、beta 套件迁移和批量套件编排继续暂缓。

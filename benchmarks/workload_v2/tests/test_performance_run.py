@@ -3,6 +3,7 @@
 import asyncio
 import copy
 from dataclasses import replace
+import errno
 import json
 import os
 from pathlib import Path
@@ -318,14 +319,37 @@ def test_cli_forwards_explicit_run_without_real_startup(prepared, tmp_path, monk
     execute_run.assert_called_once()
 
 
-def test_existing_port_is_refused_without_touching_listener():
+@pytest.mark.parametrize('reuse_address', [False, True])
+def test_existing_port_is_refused_without_touching_listener(reuse_address):
     with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, int(reuse_address))
         listener.bind(('127.0.0.1', 0))
         listener.listen()
         port = listener.getsockname()[1]
         with pytest.raises(OSError):
             managed.check_port('127.0.0.1', port)
         assert listener.fileno() >= 0
+
+
+def test_closed_server_time_wait_does_not_block_next_run():
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        listener.settimeout(2)
+        address = listener.getsockname()
+        with socket.create_connection(address, timeout=2) as client:
+            with listener.accept()[0] as connection:
+                # The server actively closes, leaving TIME_WAIT on its listening port.
+                connection.shutdown(socket.SHUT_WR)
+                assert client.recv(1) == b''
+                client.close()
+    with socket.socket() as non_reusing_probe:
+        with pytest.raises(OSError) as error:
+            non_reusing_probe.bind(address)
+        assert error.value.errno == errno.EADDRINUSE
+    managed.check_port(*address)
+    managed.check_port(*address)
 
 
 def enable_cpu_cache(lifecycle):
