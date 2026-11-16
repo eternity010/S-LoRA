@@ -195,6 +195,8 @@ class DataParallelRouterManager:
                 os.makedirs(debug_dir, exist_ok=True)
             with open(self._routing_debug_file, "w"):
                 pass
+        from slora.server.router.routing_shadow import RoutingShadowRecorder
+        self._routing_shadow = RoutingShadowRecorder.from_environment(self.router)
         
         print(f"[DataParallelRouterManager] Configuration:")
         print(f"[DataParallelRouterManager]   Number of workers: {self.num_workers}")
@@ -1072,9 +1074,24 @@ class DataParallelRouterManager:
         aware = self.routing_strategy == 'adapter-aware'
         adapter_dir = request.get('adapter_dir', '')
         for attempt in range(3):
+            shadow = getattr(self, '_routing_shadow', None)
+            shadow_snapshot, shadow_started = None, None
+            if shadow is not None:
+                try:
+                    from slora.server.router.routing_shadow import capture
+                    shadow_started = time.perf_counter()
+                    shadow_snapshot = capture(self.router, request, self._dispatch_tracker)
+                except Exception:
+                    logger.exception('Failed to capture routing shadow state')
             worker_id = self.router.select_worker(adapter_dir) if aware else self.router.select_worker()
             if aware and not self.router.worker_states[worker_id].is_healthy:
                 raise RuntimeError('Refusing dispatch to an unhealthy Worker selected by fallback')
+            if shadow is not None and shadow_snapshot is not None:
+                try:
+                    shadow.record(shadow_snapshot, self.router, worker_id, attempt, shadow_started)
+                except Exception:
+                    # Missing/error rows invalidate diagnostics, never change the live dispatch.
+                    logger.exception('Failed to record routing shadow comparison')
             cache_hit = self._observe_worker_cache(worker_id, adapter_dir) if not aware else False
             # Record the decision before adding this request's own contribution.
             try:
@@ -1390,6 +1407,8 @@ class DataParallelRouterManager:
                     serving_limits={key: getattr(self.args, key, None) for key in (
                         'batch_max_tokens', 'max_req_input_len', 'max_req_total_len', 'running_max_req_size')},
                     replication_enabled=getattr(self.args, 'enable_replication', False),
+                    routing_shadow_settings=(self._routing_shadow.settings
+                        if getattr(self, '_routing_shadow', None) is not None else None),
                     routing=dict(w1=config.w1, w2=config.w2, w3=config.w3,
                                  load_metric=config.load_metric, profiled_rank_beta=config.profiled_rank_beta),
                     workers=workers)

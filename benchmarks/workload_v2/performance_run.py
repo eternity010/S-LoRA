@@ -107,6 +107,8 @@ def check_snapshot(stats, config, plan, run_id, barrier_wall, *, expected_count,
             raise ValueError('Performance server identity changed')
         raise SnapshotPending('Waiting for this run\'s server receipt')
     require(snapshot.get('version') == 1, 'Unsupported performance receipt version')
+    require(snapshot.get('routing_shadow_settings') == plan.get('routing_shadow'),
+            'Server routing shadow settings differ')
     require(isinstance(snapshot.get('routing_epoch'), str) and snapshot['routing_epoch'], 'Missing routing epoch')
     require(type(snapshot.get('router_pid')) is int and snapshot['router_pid'] > 0, 'Missing router PID')
     if epoch is not None:
@@ -289,6 +291,14 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
     require(plan['identity']['config'] == asdict(config), 'Config differs from CPU plan')
     require(config.allow_shared_gpu is False and config.enable_replication is False,
             'Performance runs require exclusive GPUs and replication disabled')
+    shadow = plan.get('routing_shadow')
+    if shadow is not None:
+        from slora.server.router.routing_shadow import validate_settings
+        from slora.server.router.worker_state import RoutingConfig
+        validate_settings(shadow, RoutingConfig(strategy=config.routing_strategy,
+            load_metric=config.load_metric, w1=config.routing_w1, w2=config.routing_w2,
+            w3=config.routing_w3, profiled_rank_beta=config.profiled_rank_beta))
+        require(w2_values is None, 'Routing shadow diagnostics do not support w2 sweeps')
     variants = prepare_w2_sweep(config, plan, w2_values) if w2_values is not None else [(config, plan)]
     sweeping = w2_values is not None
     config, plan = variants[0]
@@ -305,10 +315,14 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
         'slora/server/api_server.py', 'slora/server/router/worker_state_reporter.py',
         'slora/server/router/gpu_worker.py', 'slora/server/router/req_queue.py',
         'slora/server/router/dispatch_tracker.py', 'slora/server/router/model_infer/model_rpc.py',
+        'slora/server/router/adapter_aware_router.py', 'slora/server/router/worker_state.py',
+        'slora/server/router/rwpt.py', 'slora/server/router/routing_shadow.py',
         'slora/models/peft/lora_adapter.py', 'slora/models/peft/cpu_adapter_cache.py',
         'slora/models/peft/layer_weights/hf_load_utils.py', 'slora/models/peft/layer_weights/lora_layer_weight.py',
         'slora/models/peft/lora_unordered_batch_infer.py',
         'slora/models/peft/triton_kernel/lora/lora_prefill.py'}
+    if shadow is not None:
+        sources.add('benchmarks/workload_v2/routing_shadow.py')
     packages = {}
     for name in ('torch', 'transformers', 'tokenizers', 'numpy', 'aiohttp', 'triton'):
         try:
@@ -326,6 +340,9 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
     if sweeping:
         manifest.update(protocol='managed-w2-sweep-v1', cache_protocol='reused-server-reset-adapter-cache',
                         w2_values=list(w2_values))
+    if shadow is not None:
+        manifest.update(protocol='managed-routing-shadow-v1', routing_shadow=shadow)
+        manifest['measured_logs']['routing_shadow'] = True
     summary = dict(run_id=run_id, status='running', phase='preparing', errors=[],
                    performance_result=False, cleanup_confirmed=False)
     trials = []
@@ -359,6 +376,9 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
         PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ.get('PATH', ''),
         PYTHONPATH=str(ROOT) + (os.pathsep + os.environ['PYTHONPATH'] if os.environ.get('PYTHONPATH') else ''),
         SLORA_VALIDATION_DIR=None, SLORA_ROUTING_DEBUG_FILE=None, SLORA_CACHE_VALIDATION=None)
+    # A normal performance run must also suppress inherited shadow instrumentation.
+    environment['SLORA_ROUTING_SHADOW'] = (json.dumps(dict(path=str(output / 'routing_shadow.jsonl'), settings=shadow))
+                                         if shadow is not None else None)
     old_environment = {key: os.environ.get(key) for key in environment}
     cleaning, signal_number, active_replay_task = False, None, None
     current_summary, current_output = summary, output
@@ -525,8 +545,23 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        if shadow is not None and summary['status'] == 'completed':
+            try:
+                from slora.server.router.routing_shadow import analyze
+                report = analyze(output / 'routing_shadow.jsonl', records, shadow)
+                atomic_write(output / 'routing_shadow_summary.json', report)
+                require(report['status'] == 'passed', 'No comparable multi-worker shadow decisions')
+                summary['routing_shadow'] = report
+            except Exception as error:
+                summary.update(status='failed', validation_status='failed')
+                summary['errors'].append(f'Shadow validation failed: {type(error).__name__}: {error}')
+        successful = summary['status'] == 'completed' and summary['cleanup_confirmed']
+        if shadow is not None:
+            summary['diagnostic_result'] = successful
+            if 'metrics' in summary:
+                summary['diagnostic_client_metrics'] = summary.pop('metrics')
         summary.update(finished_at=utc_now(), observed_requests=sum(len(t['records']) for t in trials),
-                       performance_result=summary['status'] == 'completed' and summary['cleanup_confirmed'])
+                       performance_result=successful and shadow is None)
         manifest['gpu_inventory'] = observer.inventory if observer is not None else []
         if measured is not None and not sweeping:
             manifest['replay_start_utc'] = measured['replay_start_utc']
@@ -564,12 +599,19 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
             else:
                 atomic_write(output / 'request_records.jsonl', sorted(records, key=lambda r: r['trace_req_id']), jsonl=True)
                 atomic_write(output / 'server_receipts.json', receipts)
+            if shadow is not None:
+                manifest['shadow_artifacts'] = {name: dict(sha256=sha256(output / name),
+                    size_bytes=(output / name).stat().st_size)
+                    for name in ('routing_shadow.jsonl', 'routing_shadow_summary.json')
+                    if (output / name).is_file()}
             atomic_write(output / 'gpu_observations.json', observer.samples if observer is not None else [])
             atomic_write(output / 'manifest.json', manifest)
             summary['phase'] = 'finished'
             atomic_write(output / 'summary.json', summary)
         except Exception as error:
             summary.update(status='failed', performance_result=False)
+            if shadow is not None:
+                summary['diagnostic_result'] = False
             summary['errors'].append(f'Persistence failed: {type(error).__name__}: {error}')
             try:
                 atomic_write(output / 'summary.json', summary)
@@ -577,5 +619,5 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                 pass
     print('Run: ' + run_id + '\nResults: ' + str(output), flush=True)
     print(json.dumps(summary, indent=2, allow_nan=False), flush=True)
-    exit_code = 0 if summary['performance_result'] else (128 + signal_number if signal_number else 1)
+    exit_code = 0 if (summary['performance_result'] or summary.get('diagnostic_result')) else (128 + signal_number if signal_number else 1)
     return summary, exit_code
