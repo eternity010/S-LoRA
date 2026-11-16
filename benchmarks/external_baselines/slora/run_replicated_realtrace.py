@@ -18,8 +18,10 @@ import aiohttp
 import requests
 
 
-DEFAULT_SLORA_PYTHON = "/home/hzheng/.conda/envs/slora-baseline/bin/python"
-DEFAULT_SLORA_REPO = "/home/hzheng/S-LoRA-baseline"
+DEFAULT_SLORA_PYTHON = os.environ.get(
+    "SLORA_BASELINE_PYTHON", str(Path.home() / "miniconda3/envs/slora-baseline/bin/python")
+)
+DEFAULT_SLORA_REPO = str(Path.home() / "S-LoRA-baseline")
 DEFAULT_MODEL = "/home/hzheng/models/llama-7b"
 DEFAULT_RANK16_ADAPTER = "/home/hzheng/models/alpaca-lora-7b"
 DEFAULT_RANK64_ADAPTER = "/home/hzheng/models/bactrian-x-llama-7b-lora"
