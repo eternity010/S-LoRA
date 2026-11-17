@@ -85,6 +85,7 @@ class GPUWorker:
         self.req_queue = None  # 将在 _setup_request_queue() 中初始化
         self.current_batch = None
         self.prefilling_batch = None
+        self._batch_forecast_prefill_phase = 'idle'
         
         # ZMQ 通信相关（待后续任务实现）
         self.context = None
@@ -107,6 +108,12 @@ class GPUWorker:
         self._profiled_rank_beta: float = getattr(
             self.args, 'profiled_rank_beta', DEFAULT_PROFILED_RANK_BETA
         )
+        self._batch_forecast_options = None
+        if os.environ.get('SLORA_BATCH_FORECAST_SHADOW'):
+            import json
+            from .batch_forecast import validate_settings
+            self._batch_forecast_options = json.loads(os.environ['SLORA_BATCH_FORECAST_SHADOW'])
+            validate_settings(self._batch_forecast_options['settings'])
         
         # 模型 hidden_dim（从 model config 自动检测，回退到 args 或默认 4096）
         self._hidden_dim: int = getattr(self.args, 'hidden_dim', None) or 4096
@@ -324,7 +331,7 @@ class GPUWorker:
         except Exception:
             pool_used_ratio = 0.0
 
-        return {
+        result = {
             'routing_epoch': getattr(self, '_routing_epoch', None),
             'ack_dispatch_seq': getattr(self, '_ack_dispatch_seq', 0),
             'cached_adapters': cached_adapters,
@@ -351,6 +358,11 @@ class GPUWorker:
             'hidden_dim': self._hidden_dim,
             'top_k_rwpt_adapters': self._compute_top_k_rwpt_adapters(),
         }
+        options = getattr(self, '_batch_forecast_options', None)
+        if options is not None:
+            from .batch_forecast import worker_snapshot
+            result['batch_forecast_snapshot'] = worker_snapshot(self, options)
+        return result
 
     def _compute_top_k_rwpt_adapters(self, k: int = 5) -> List[Tuple[str, float]]:
         """
@@ -572,6 +584,7 @@ class GPUWorker:
             )
             self.prefilling_batch = batch
             if batch is not None:
+                self._batch_forecast_prefill_phase = 'preparing'
                 self._write_validation_state('admitted')
                 try:
                     if not getattr(self.args, 'no_lora', False) and batch.adapter_dirs:
@@ -1460,13 +1473,17 @@ class GPUWorker:
                 try:
                     if preparation_error is not None:
                         raise preparation_error
+                    self._batch_forecast_prefill_phase = 'ready'
                     await self._cooperative_checkpoint()
 
                     # 执行 prefill，获取第一个 token
                     self._write_validation_state('before_prefill')
+                    self._batch_forecast_prefill_phase = 'executing'
                     req_to_out_token_id = await self.model_rpc.prefill_batch(new_batch.batch_id)
+                    self._batch_forecast_prefill_phase = 'prefilled'
                     self._write_validation_state('after_prefill')
                     await self._cooperative_checkpoint()
+                    self._batch_forecast_prefill_phase = 'finishing'
 
                     # 将第一个 token 添加到新批次的请求中
                     for req_id, (new_token_id, new_gen_metadata) in req_to_out_token_id.items():
@@ -1623,6 +1640,7 @@ class GPUWorker:
 
         finally:
             self.prefilling_batch = None
+            self._batch_forecast_prefill_phase = 'idle'
             if new_batch is not None or self.current_batch is not None or responses:
                 self._write_validation_state('step_end')
 

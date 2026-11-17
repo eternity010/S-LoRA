@@ -13,6 +13,7 @@ class PendingDispatch:
     rwpt_tokens: int
     uncertain: bool = False
     created_at: float = field(default_factory=time.monotonic)
+    batch_request: dict = None
 
 
 class DispatchTracker:

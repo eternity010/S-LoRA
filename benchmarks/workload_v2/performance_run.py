@@ -109,6 +109,8 @@ def check_snapshot(stats, config, plan, run_id, barrier_wall, *, expected_count,
     require(snapshot.get('version') == 1, 'Unsupported performance receipt version')
     require(snapshot.get('routing_shadow_settings') == plan.get('routing_shadow'),
             'Server routing shadow settings differ')
+    require(snapshot.get('batch_forecast_settings') == plan.get('batch_forecast'),
+            'Server batch forecast settings differ')
     require(isinstance(snapshot.get('routing_epoch'), str) and snapshot['routing_epoch'], 'Missing routing epoch')
     require(type(snapshot.get('router_pid')) is int and snapshot['router_pid'] > 0, 'Missing router PID')
     if epoch is not None:
@@ -293,6 +295,13 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
             'Performance runs require exclusive GPUs and replication disabled')
     shadow = plan.get('routing_shadow')
     batch_diagnostics = plan.get('batch_diagnostics')
+    batch_forecast = plan.get('batch_forecast')
+    if batch_forecast is not None:
+        from slora.server.router.batch_forecast import validate_settings
+        validate_settings(batch_forecast)
+        require(batch_diagnostics is not None and shadow is None and w2_values is None
+                and batch_forecast['beta'] == config.profiled_rank_beta,
+                'Batch forecast requires matching batch diagnostics without shadow/sweeps')
     diagnostic = shadow is not None or batch_diagnostics is not None
     if batch_diagnostics is not None:
         from slora.server.router.prefill_diagnostics import PROTOCOL as BATCH_PROTOCOL
@@ -331,8 +340,11 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
     if shadow is not None:
         sources.add('benchmarks/workload_v2/routing_shadow.py')
     sources.add('slora/server/router/prefill_diagnostics.py')
+    sources.add('slora/server/router/batch_forecast.py')
     if batch_diagnostics is not None:
         sources.add('benchmarks/workload_v2/batch_diagnostics.py')
+    if batch_forecast is not None:
+        sources.add('benchmarks/workload_v2/batch_forecast.py')
     packages = {}
     for name in ('torch', 'transformers', 'tokenizers', 'numpy', 'aiohttp', 'triton'):
         try:
@@ -356,6 +368,9 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
     if batch_diagnostics is not None:
         manifest.update(protocol='managed-prefill-batch-diagnostics-v1', batch_diagnostics=batch_diagnostics)
         manifest['measured_logs']['prefill_batches'] = True
+    if batch_forecast is not None:
+        manifest.update(protocol='managed-' + batch_forecast['protocol'],batch_forecast=batch_forecast)
+        manifest['measured_logs']['batch_forecast'] = True
     summary = dict(run_id=run_id, status='running', phase='preparing', errors=[],
                    performance_result=False, cleanup_confirmed=False)
     trials = []
@@ -394,6 +409,8 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                                          if shadow is not None else None)
     environment['SLORA_PREFILL_BATCH_DIAGNOSTICS'] = (json.dumps(dict(directory=str(output / 'prefill_batches'),
         run_id=run_id, settings=batch_diagnostics)) if batch_diagnostics is not None else None)
+    environment['SLORA_BATCH_FORECAST_SHADOW'] = (json.dumps(dict(path=str(output/'batch_forecast.jsonl'),
+        run_id=run_id,settings=batch_forecast)) if batch_forecast is not None else None)
     old_environment = {key: os.environ.get(key) for key in environment}
     cleaning, signal_number, active_replay_task = False, None, None
     current_summary, current_output = summary, output
@@ -494,6 +511,10 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                 receipts['batch_headers'] = read_headers(output / 'prefill_batches', config,
                     batch_diagnostics, run_id, runner._get_slora_pids(),
                     before['performance_snapshot'].get('serving_limits'))
+            if batch_forecast is not None:
+                from .batch_forecast import read_header
+                receipts['forecast_header'] = read_header(output/'batch_forecast.jsonl',batch_forecast,
+                    run_id,before['performance_snapshot']['router_pid'])
             checkpoint('replaying')
             measured = asyncio.run(execute_replay())
             trial['measured'] = measured
@@ -587,6 +608,20 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
             except Exception as error:
                 summary.update(status='failed', validation_status='failed')
                 summary['errors'].append(f'Batch diagnostic validation failed: {type(error).__name__}: {error}')
+        if batch_forecast is not None and summary['status'] == 'completed':
+            try:
+                from .batch_forecast import analyze
+                report,details = analyze(output/'batch_forecast.jsonl',batch_forecast,run_id,
+                    receipts['before']['performance_snapshot']['router_pid'],records,output/'prefill_batches')
+                atomic_write(output/'batch_forecast_summary.json',report)
+                atomic_write(output/'batch_forecast_comparisons.jsonl',details,jsonl=True)
+                summary['batch_forecast'] = {key:report[key] for key in ('status','requests','predicted_requests',
+                    'coverage','abstention_reasons','coarse_forecast','exact_membership_rate','branch_accuracy')}
+                if 'paired_comparison' in report:
+                    summary['batch_forecast']['paired_comparison'] = report['paired_comparison']
+            except Exception as error:
+                summary.update(status='failed',validation_status='failed')
+                summary['errors'].append(f'Batch forecast validation failed: {type(error).__name__}: {error}')
         successful = summary['status'] == 'completed' and summary['cleanup_confirmed']
         if diagnostic:
             summary['diagnostic_result'] = successful
@@ -641,6 +676,10 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                     dict(sha256=sha256(path), size_bytes=path.stat().st_size)
                     for path in [output/'batch_diagnostics_summary.json', *sorted((output/'prefill_batches').glob('worker_*.jsonl'))]
                     if path.is_file()}
+            if batch_forecast is not None:
+                manifest['forecast_artifacts'] = {name:dict(sha256=sha256(output/name),size_bytes=(output/name).stat().st_size)
+                    for name in ('batch_forecast.jsonl','batch_forecast_summary.json','batch_forecast_comparisons.jsonl')
+                    if (output/name).is_file()}
             atomic_write(output / 'gpu_observations.json', observer.samples if observer is not None else [])
             atomic_write(output / 'manifest.json', manifest)
             summary['phase'] = 'finished'

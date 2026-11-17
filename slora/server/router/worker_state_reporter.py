@@ -199,6 +199,7 @@ class WorkerStateReporter:
                         'current_batch_prompt_tokens', 0
                     ),
                     top_k_rwpt_adapters=state_dict.get('top_k_rwpt_adapters', []),
+                    batch_forecast_snapshot=state_dict.get('batch_forecast_snapshot'),
                 )
             except Exception as e:
                 logger.error(f"Error getting state: {e}")
@@ -268,6 +269,8 @@ class WorkerStateReporter:
             # Hot adapter replication: top-K RWPT contributors
             'top_k_rwpt_adapters': [list(t) for t in state.top_k_rwpt_adapters],
         }
+        if state.batch_forecast_snapshot is not None:
+            msg['batch_forecast_snapshot'] = state.batch_forecast_snapshot
         # 静态 profiling 元数据缓存后随每次心跳发送，便于诊断和版本核对。
         if hasattr(self, '_cached_adapter_startup'):
             msg['adapter_startup'] = self._cached_adapter_startup

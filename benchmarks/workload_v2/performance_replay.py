@@ -85,6 +85,7 @@ def validate_plan(plan):
         require(plan.get('startup', {}) == plan['identity'].get('startup', {}), 'Startup identity changed')
         require(plan.get('routing_shadow') == plan['identity'].get('routing_shadow'), 'Shadow identity changed')
         require(plan.get('batch_diagnostics') == plan['identity'].get('batch_diagnostics'), 'Batch diagnostic identity changed')
+        require(plan.get('batch_forecast') == plan['identity'].get('batch_forecast'), 'Batch forecast identity changed')
     require(type(plan.get('startup', {}).get('cpu_adapter_cache', False)) is bool,
             'cpu_adapter_cache must be boolean')
     duration = trace['duration_s']

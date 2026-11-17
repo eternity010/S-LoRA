@@ -197,6 +197,8 @@ class DataParallelRouterManager:
                 pass
         from slora.server.router.routing_shadow import RoutingShadowRecorder
         self._routing_shadow = RoutingShadowRecorder.from_environment(self.router)
+        from slora.server.router.batch_forecast import BatchForecastRecorder
+        self._batch_forecast = BatchForecastRecorder.from_environment(self.router)
         
         print(f"[DataParallelRouterManager] Configuration:")
         print(f"[DataParallelRouterManager]   Number of workers: {self.num_workers}")
@@ -449,6 +451,12 @@ class DataParallelRouterManager:
         sequence = self._dispatch_tracker.reserve(
             worker_id, request.get('request_id'), prompt_len, rwpt,
         )
+        forecast = getattr(self, '_batch_forecast', None)
+        if forecast is not None:
+            try:
+                self._dispatch_tracker.pending[worker_id][sequence].batch_request = forecast.request_metadata(request,self.router)
+            except Exception:
+                logger.exception('Cannot record pending forecast metadata; normal dispatch is unchanged')
         self._publish_worker_load(worker_id)
         self._record_dispatch('dispatch_reserved', worker_id, sequence)
         return sequence
@@ -1086,6 +1094,12 @@ class DataParallelRouterManager:
             worker_id = self.router.select_worker(adapter_dir) if aware else self.router.select_worker()
             if aware and not self.router.worker_states[worker_id].is_healthy:
                 raise RuntimeError('Refusing dispatch to an unhealthy Worker selected by fallback')
+            forecast = getattr(self, '_batch_forecast', None)
+            if forecast is not None:
+                try:
+                    forecast.record(self.router,self._dispatch_tracker,request,worker_id,attempt)
+                except Exception:
+                    logger.exception('Batch forecast failed; normal selection and dispatch are unchanged')
             if shadow is not None and shadow_snapshot is not None:
                 try:
                     shadow.record(shadow_snapshot, self.router, worker_id, attempt, shadow_started)
@@ -1409,6 +1423,8 @@ class DataParallelRouterManager:
                     replication_enabled=getattr(self.args, 'enable_replication', False),
                     routing_shadow_settings=(self._routing_shadow.settings
                         if getattr(self, '_routing_shadow', None) is not None else None),
+                    batch_forecast_settings=(self._batch_forecast.settings
+                        if getattr(self, '_batch_forecast', None) is not None else None),
                     routing=dict(w1=config.w1, w2=config.w2, w3=config.w3,
                                  load_metric=config.load_metric, profiled_rank_beta=config.profiled_rank_beta),
                     workers=workers)
@@ -1902,6 +1918,7 @@ class DataParallelRouterManager:
                     top_k_rwpt_adapters=[
                         tuple(t) for t in message.get('top_k_rwpt_adapters', [])
                     ],
+                    batch_forecast_snapshot=message.get('batch_forecast_snapshot'),
                 )
 
                 if isinstance(self.router, AdapterAwareRouter):
