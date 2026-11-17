@@ -276,6 +276,9 @@ class ModelRpcServer(rpyc.Service):
     # @calculate_time(show=True, min_cost_ms=300)
     # @calculate_time(show=True, min_cost_ms=0)
     def exposed_prefill_batch(self, batch_id):
+        recorder = getattr(self, '_prefill_batch_log', None)
+        if recorder is not None:
+            return recorder.forward(self, batch_id)
         return self.forward(batch_id, is_prefill=True)
 
     # @calculate_time(show=True, min_cost_ms=200)

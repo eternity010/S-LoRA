@@ -1144,6 +1144,12 @@ class GPUWorker:
             else:
                 self._profiled_alpha = float(manual_alpha)
                 print(f"[Worker {self.worker_id}] decode_cost_alpha manual override: {self._profiled_alpha}")
+
+            # Attach after startup profiling so only real replay requests enter these logs.
+            if os.environ.get('SLORA_PREFILL_BATCH_DIAGNOSTICS'):
+                from slora.server.router.prefill_diagnostics import PrefillBatchLog
+                self.model_rpc.model._prefill_batch_log = PrefillBatchLog.from_environment(
+                    self.model_rpc.model, self.worker_id, self.gpu_id, self._profiled_rank_beta)
             
         except Exception as e:
             print(f"[Worker {self.worker_id}] ========== Model Loading Failed ==========")

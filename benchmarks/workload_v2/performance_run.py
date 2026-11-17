@@ -292,6 +292,13 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
     require(config.allow_shared_gpu is False and config.enable_replication is False,
             'Performance runs require exclusive GPUs and replication disabled')
     shadow = plan.get('routing_shadow')
+    batch_diagnostics = plan.get('batch_diagnostics')
+    diagnostic = shadow is not None or batch_diagnostics is not None
+    if batch_diagnostics is not None:
+        from slora.server.router.prefill_diagnostics import PROTOCOL as BATCH_PROTOCOL
+        require(shadow is None and w2_values is None, 'Batch diagnostics cannot be combined with shadow/w2 sweeps')
+        require(batch_diagnostics == dict(protocol=BATCH_PROTOCOL, beta=config.profiled_rank_beta,
+                timing='model_rpc_prefill_wall', scope='all_prefill_batches'), 'Invalid batch diagnostic settings')
     if shadow is not None:
         from slora.server.router.routing_shadow import validate_settings
         from slora.server.router.worker_state import RoutingConfig
@@ -323,6 +330,9 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
         'slora/models/peft/triton_kernel/lora/lora_prefill.py'}
     if shadow is not None:
         sources.add('benchmarks/workload_v2/routing_shadow.py')
+    sources.add('slora/server/router/prefill_diagnostics.py')
+    if batch_diagnostics is not None:
+        sources.add('benchmarks/workload_v2/batch_diagnostics.py')
     packages = {}
     for name in ('torch', 'transformers', 'tokenizers', 'numpy', 'aiohttp', 'triton'):
         try:
@@ -343,6 +353,9 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
     if shadow is not None:
         manifest.update(protocol='managed-routing-shadow-v1', routing_shadow=shadow)
         manifest['measured_logs']['routing_shadow'] = True
+    if batch_diagnostics is not None:
+        manifest.update(protocol='managed-prefill-batch-diagnostics-v1', batch_diagnostics=batch_diagnostics)
+        manifest['measured_logs']['prefill_batches'] = True
     summary = dict(run_id=run_id, status='running', phase='preparing', errors=[],
                    performance_result=False, cleanup_confirmed=False)
     trials = []
@@ -379,6 +392,8 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
     # A normal performance run must also suppress inherited shadow instrumentation.
     environment['SLORA_ROUTING_SHADOW'] = (json.dumps(dict(path=str(output / 'routing_shadow.jsonl'), settings=shadow))
                                          if shadow is not None else None)
+    environment['SLORA_PREFILL_BATCH_DIAGNOSTICS'] = (json.dumps(dict(directory=str(output / 'prefill_batches'),
+        run_id=run_id, settings=batch_diagnostics)) if batch_diagnostics is not None else None)
     old_environment = {key: os.environ.get(key) for key in environment}
     cleaning, signal_number, active_replay_task = False, None, None
     current_summary, current_output = summary, output
@@ -474,6 +489,11 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                     'Receipt is not from an owned router process')
             session_identity = identity
             receipts['before'] = before
+            if batch_diagnostics is not None:
+                from .batch_diagnostics import read_headers
+                receipts['batch_headers'] = read_headers(output / 'prefill_batches', config,
+                    batch_diagnostics, run_id, runner._get_slora_pids(),
+                    before['performance_snapshot'].get('serving_limits'))
             checkpoint('replaying')
             measured = asyncio.run(execute_replay())
             trial['measured'] = measured
@@ -555,13 +575,25 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
             except Exception as error:
                 summary.update(status='failed', validation_status='failed')
                 summary['errors'].append(f'Shadow validation failed: {type(error).__name__}: {error}')
+        if batch_diagnostics is not None and summary['status'] == 'completed':
+            try:
+                from .batch_diagnostics import analyze
+                report = analyze(output / 'prefill_batches', config, plan, records,
+                    receipts['batch_headers'], receipts['after']['worker_request_counts'])
+                atomic_write(output / 'batch_diagnostics_summary.json', report)
+                summary['batch_diagnostics'] = dict(status=report['status'], requests=report['requests'],
+                    prefill_batches=report['prefill_batches'],
+                    groups={name:report['groups'][name] for name in ('single_vs_multi', 'branch')})
+            except Exception as error:
+                summary.update(status='failed', validation_status='failed')
+                summary['errors'].append(f'Batch diagnostic validation failed: {type(error).__name__}: {error}')
         successful = summary['status'] == 'completed' and summary['cleanup_confirmed']
-        if shadow is not None:
+        if diagnostic:
             summary['diagnostic_result'] = successful
             if 'metrics' in summary:
                 summary['diagnostic_client_metrics'] = summary.pop('metrics')
         summary.update(finished_at=utc_now(), observed_requests=sum(len(t['records']) for t in trials),
-                       performance_result=successful and shadow is None)
+                       performance_result=successful and not diagnostic)
         manifest['gpu_inventory'] = observer.inventory if observer is not None else []
         if measured is not None and not sweeping:
             manifest['replay_start_utc'] = measured['replay_start_utc']
@@ -604,13 +636,18 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                     size_bytes=(output / name).stat().st_size)
                     for name in ('routing_shadow.jsonl', 'routing_shadow_summary.json')
                     if (output / name).is_file()}
+            if batch_diagnostics is not None:
+                manifest['batch_artifacts'] = {path.relative_to(output).as_posix():
+                    dict(sha256=sha256(path), size_bytes=path.stat().st_size)
+                    for path in [output/'batch_diagnostics_summary.json', *sorted((output/'prefill_batches').glob('worker_*.jsonl'))]
+                    if path.is_file()}
             atomic_write(output / 'gpu_observations.json', observer.samples if observer is not None else [])
             atomic_write(output / 'manifest.json', manifest)
             summary['phase'] = 'finished'
             atomic_write(output / 'summary.json', summary)
         except Exception as error:
             summary.update(status='failed', performance_result=False)
-            if shadow is not None:
+            if diagnostic:
                 summary['diagnostic_result'] = False
             summary['errors'].append(f'Persistence failed: {type(error).__name__}: {error}')
             try:
