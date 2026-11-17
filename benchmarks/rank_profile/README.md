@@ -2,6 +2,12 @@
 
 This directory contains the scripts used to build Figure 1(a).
 
+The separate [fixed-batch mixed-rank diagnostic](MIXED_PREFILL.md) checks the frozen
+rank cost proxy on native LLaMA-2 adapters and the DP Worker's world_size=1 backend.
+Use `python -m benchmarks.rank_profile.mixed_prefill --dry-run` for CPU preparation;
+the original sequential profiler below is unchanged. The new diagnostic does not
+change beta or routing capacity and is excluded from end-to-end performance results.
+
 1. `prepare_rank_adapters.py` slices one rank-64 LoRA checkpoint into
    rank 8, 16, and 32 checkpoints. The rank-64 entry is a symlink to the
    source checkpoint, so all profiled adapters share the same layer layout.
