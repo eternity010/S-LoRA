@@ -200,6 +200,7 @@ class WorkerStateReporter:
                     ),
                     top_k_rwpt_adapters=state_dict.get('top_k_rwpt_adapters', []),
                     batch_forecast_snapshot=state_dict.get('batch_forecast_snapshot'),
+                    resource_snapshot=state_dict.get('resource_snapshot'),
                 )
             except Exception as e:
                 logger.error(f"Error getting state: {e}")
@@ -271,6 +272,8 @@ class WorkerStateReporter:
         }
         if state.batch_forecast_snapshot is not None:
             msg['batch_forecast_snapshot'] = state.batch_forecast_snapshot
+        if state.resource_snapshot is not None:
+            msg['resource_snapshot'] = state.resource_snapshot
         # 静态 profiling 元数据缓存后随每次心跳发送，便于诊断和版本核对。
         if hasattr(self, '_cached_adapter_startup'):
             msg['adapter_startup'] = self._cached_adapter_startup

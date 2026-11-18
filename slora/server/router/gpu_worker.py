@@ -114,6 +114,13 @@ class GPUWorker:
             from .batch_forecast import validate_settings
             self._batch_forecast_options = json.loads(os.environ['SLORA_BATCH_FORECAST_SHADOW'])
             validate_settings(self._batch_forecast_options['settings'])
+        self._resource_shadow_options = None
+        self._resource_admission_log = None
+        if os.environ.get('SLORA_RESOURCE_SHADOW'):
+            from .resource_shadow import validate_settings
+            import json
+            self._resource_shadow_options = json.loads(os.environ['SLORA_RESOURCE_SHADOW'])
+            validate_settings(self._resource_shadow_options['settings'])
         
         # 模型 hidden_dim（从 model config 自动检测，回退到 args 或默认 4096）
         self._hidden_dim: int = getattr(self.args, 'hidden_dim', None) or 4096
@@ -362,6 +369,10 @@ class GPUWorker:
         if options is not None:
             from .batch_forecast import worker_snapshot
             result['batch_forecast_snapshot'] = worker_snapshot(self, options)
+        options = getattr(self, '_resource_shadow_options', None)
+        if options is not None:
+            from .resource_shadow import worker_snapshot
+            result['resource_snapshot'] = worker_snapshot(self, options)
         return result
 
     def _compute_top_k_rwpt_adapters(self, k: int = 5) -> List[Tuple[str, float]]:
@@ -518,6 +529,12 @@ class GPUWorker:
         if recorder is not None:
             recorder(event, **fields)
 
+    def _record_admission_event(self, event, **fields):
+        self._write_validation_event(event, **fields)
+        recorder = getattr(self, '_resource_admission_log', None)
+        if recorder is not None:
+            recorder.attempt(event, **fields)
+
     def _validation_request(self, req):
         rank = self.lora_ranks.get(req.adapter_dir, 0)
         return dict(request_id=req.request_id, adapter_dir=req.adapter_dir,
@@ -585,6 +602,10 @@ class GPUWorker:
             self.prefilling_batch = batch
             if batch is not None:
                 self._batch_forecast_prefill_phase = 'preparing'
+                recorder = getattr(self, '_resource_admission_log', None)
+                if recorder is not None:
+                    for req in batch.reqs:
+                        recorder.admitted(req)
                 self._write_validation_state('admitted')
                 try:
                     if not getattr(self.args, 'no_lora', False) and batch.adapter_dirs:
@@ -1196,6 +1217,11 @@ class GPUWorker:
         )
         if getattr(self, '_validation_log', None) is not None:
             self.req_queue.validation_callback = self._write_validation_event
+        if getattr(self, '_resource_shadow_options', None) is not None:
+            from .resource_shadow import AdmissionLog
+            self._resource_admission_log = AdmissionLog(self._resource_shadow_options, self)
+        if getattr(self, '_resource_admission_log', None) is not None:
+            self.req_queue.validation_callback = self._record_admission_event
         print(f"[Worker {self.worker_id}] Request queue initialized: "
               f"max_total_tokens={self.args.max_total_token_num}, "
               f"batch_max_tokens={self.args.batch_max_tokens}, "
@@ -1859,6 +1885,9 @@ class GPUWorker:
                 self._write_validation_event('received', **self._validation_request(req))
             except Exception as error:
                 print(f'[Worker {self.worker_id}] Failed to record received request: {error}')
+        recorder = getattr(self, '_resource_admission_log', None)
+        if recorder is not None:
+            recorder.received(req)
         return req
 
     async def _receive_requests_loop(self) -> None:

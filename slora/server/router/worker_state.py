@@ -72,6 +72,7 @@ class WorkerState:
     # Legacy reports remain readable; new Workers explicitly mark unknown caches.
     cache_state_valid: bool = True
     batch_forecast_snapshot: Optional[dict] = None
+    resource_snapshot: Optional[dict] = None
     
     def has_adapter(self, adapter_dir: str) -> bool:
         """检查是否缓存了指定的 Adapter"""
@@ -117,6 +118,8 @@ class WorkerState:
         }
         if self.batch_forecast_snapshot is not None:
             result['batch_forecast_snapshot'] = self.batch_forecast_snapshot
+        if self.resource_snapshot is not None:
+            result['resource_snapshot'] = self.resource_snapshot
         return result
     
     @classmethod
@@ -154,6 +157,7 @@ class WorkerState:
             optimistic_prefill_tokens=data.get('optimistic_prefill_tokens', 0),
             top_k_rwpt_adapters=[tuple(t) for t in data.get('top_k_rwpt_adapters', [])],
             batch_forecast_snapshot=data.get('batch_forecast_snapshot'),
+            resource_snapshot=data.get('resource_snapshot'),
         )
 
 

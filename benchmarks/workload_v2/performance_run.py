@@ -111,6 +111,8 @@ def check_snapshot(stats, config, plan, run_id, barrier_wall, *, expected_count,
             'Server routing shadow settings differ')
     require(snapshot.get('batch_forecast_settings') == plan.get('batch_forecast'),
             'Server batch forecast settings differ')
+    require(snapshot.get('resource_shadow_settings') == plan.get('resource_shadow'),
+            'Server resource shadow settings differ')
     require(isinstance(snapshot.get('routing_epoch'), str) and snapshot['routing_epoch'], 'Missing routing epoch')
     require(type(snapshot.get('router_pid')) is int and snapshot['router_pid'] > 0, 'Missing router PID')
     if epoch is not None:
@@ -296,13 +298,21 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
     shadow = plan.get('routing_shadow')
     batch_diagnostics = plan.get('batch_diagnostics')
     batch_forecast = plan.get('batch_forecast')
+    resource_shadow = plan.get('resource_shadow')
+    if resource_shadow is not None:
+        from slora.server.router.resource_shadow import validate_settings
+        from slora.server.router.worker_state import RoutingConfig
+        validate_settings(resource_shadow, RoutingConfig(strategy=config.routing_strategy, load_metric=config.load_metric,
+            w1=config.routing_w1, w2=config.routing_w2, w3=config.routing_w3, profiled_rank_beta=config.profiled_rank_beta))
+        require(shadow is None and batch_diagnostics is None and batch_forecast is None and w2_values is None,
+                'Resource shadow cannot be combined with other probes or w2 sweeps')
     if batch_forecast is not None:
         from slora.server.router.batch_forecast import validate_settings
         validate_settings(batch_forecast)
         require(batch_diagnostics is not None and shadow is None and w2_values is None
                 and batch_forecast['beta'] == config.profiled_rank_beta,
                 'Batch forecast requires matching batch diagnostics without shadow/sweeps')
-    diagnostic = shadow is not None or batch_diagnostics is not None
+    diagnostic = shadow is not None or batch_diagnostics is not None or resource_shadow is not None
     if batch_diagnostics is not None:
         from slora.server.router.prefill_diagnostics import PROTOCOL as BATCH_PROTOCOL
         require(shadow is None and w2_values is None, 'Batch diagnostics cannot be combined with shadow/w2 sweeps')
@@ -341,10 +351,13 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
         sources.add('benchmarks/workload_v2/routing_shadow.py')
     sources.add('slora/server/router/prefill_diagnostics.py')
     sources.add('slora/server/router/batch_forecast.py')
+    sources.add('slora/server/router/resource_shadow.py')
     if batch_diagnostics is not None:
         sources.add('benchmarks/workload_v2/batch_diagnostics.py')
     if batch_forecast is not None:
         sources.add('benchmarks/workload_v2/batch_forecast.py')
+    if resource_shadow is not None:
+        sources.add('benchmarks/workload_v2/resource_shadow.py')
     packages = {}
     for name in ('torch', 'transformers', 'tokenizers', 'numpy', 'aiohttp', 'triton'):
         try:
@@ -371,6 +384,9 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
     if batch_forecast is not None:
         manifest.update(protocol='managed-' + batch_forecast['protocol'],batch_forecast=batch_forecast)
         manifest['measured_logs']['batch_forecast'] = True
+    if resource_shadow is not None:
+        manifest.update(protocol='managed-' + resource_shadow['protocol'], resource_shadow=resource_shadow)
+        manifest['measured_logs']['resource_shadow'] = True
     summary = dict(run_id=run_id, status='running', phase='preparing', errors=[],
                    performance_result=False, cleanup_confirmed=False)
     trials = []
@@ -411,6 +427,9 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
         run_id=run_id, settings=batch_diagnostics)) if batch_diagnostics is not None else None)
     environment['SLORA_BATCH_FORECAST_SHADOW'] = (json.dumps(dict(path=str(output/'batch_forecast.jsonl'),
         run_id=run_id,settings=batch_forecast)) if batch_forecast is not None else None)
+    environment['SLORA_RESOURCE_SHADOW'] = (json.dumps(dict(path=str(output/'resource_shadow.jsonl'),
+        directory=str(output/'admissions'), run_id=run_id, settings=resource_shadow))
+        if resource_shadow is not None else None)
     old_environment = {key: os.environ.get(key) for key in environment}
     cleaning, signal_number, active_replay_task = False, None, None
     current_summary, current_output = summary, output
@@ -515,6 +534,10 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                 from .batch_forecast import read_header
                 receipts['forecast_header'] = read_header(output/'batch_forecast.jsonl',batch_forecast,
                     run_id,before['performance_snapshot']['router_pid'])
+            if resource_shadow is not None:
+                from .resource_shadow import read_headers
+                receipts['resource_headers'] = read_headers(output, config, resource_shadow, run_id,
+                    before['performance_snapshot']['router_pid'], runner._get_slora_pids())
             checkpoint('replaying')
             measured = asyncio.run(execute_replay())
             trial['measured'] = measured
@@ -622,6 +645,19 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
             except Exception as error:
                 summary.update(status='failed',validation_status='failed')
                 summary['errors'].append(f'Batch forecast validation failed: {type(error).__name__}: {error}')
+        if resource_shadow is not None and summary['status'] == 'completed':
+            try:
+                from .resource_shadow import analyze
+                report, details = analyze(output, config, plan, records, receipts['resource_headers'],
+                                          receipts['after']['worker_request_counts'])
+                atomic_write(output/'resource_shadow_summary.json', report)
+                atomic_write(output/'resource_shadow_outcomes.jsonl', details, jsonl=True)
+                summary['resource_shadow'] = {key: report[key] for key in ('status', 'requests',
+                    'comparable_coverage', 'actionable_coverage', 'choice_changes', 'choice_change_rate',
+                    'risk_distinguishes_candidates', 'fallback_reasons', 'selected_risk_outcomes')}
+            except Exception as error:
+                summary.update(status='failed', validation_status='failed')
+                summary['errors'].append(f'Resource shadow validation failed: {type(error).__name__}: {error}')
         successful = summary['status'] == 'completed' and summary['cleanup_confirmed']
         if diagnostic:
             summary['diagnostic_result'] = successful
@@ -680,6 +716,12 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                 manifest['forecast_artifacts'] = {name:dict(sha256=sha256(output/name),size_bytes=(output/name).stat().st_size)
                     for name in ('batch_forecast.jsonl','batch_forecast_summary.json','batch_forecast_comparisons.jsonl')
                     if (output/name).is_file()}
+            if resource_shadow is not None:
+                manifest['resource_artifacts'] = {path.relative_to(output).as_posix():
+                    dict(sha256=sha256(path), size_bytes=path.stat().st_size)
+                    for path in [output/'resource_shadow.jsonl', output/'resource_shadow_summary.json',
+                        output/'resource_shadow_outcomes.jsonl', *sorted((output/'admissions').glob('worker_*.jsonl'))]
+                    if path.is_file()}
             atomic_write(output / 'gpu_observations.json', observer.samples if observer is not None else [])
             atomic_write(output / 'manifest.json', manifest)
             summary['phase'] = 'finished'

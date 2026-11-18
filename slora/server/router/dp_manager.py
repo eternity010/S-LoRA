@@ -199,6 +199,8 @@ class DataParallelRouterManager:
         self._routing_shadow = RoutingShadowRecorder.from_environment(self.router)
         from slora.server.router.batch_forecast import BatchForecastRecorder
         self._batch_forecast = BatchForecastRecorder.from_environment(self.router)
+        from slora.server.router.resource_shadow import ResourceShadowRecorder
+        self._resource_shadow = ResourceShadowRecorder.from_environment(self.router)
         
         print(f"[DataParallelRouterManager] Configuration:")
         print(f"[DataParallelRouterManager]   Number of workers: {self.num_workers}")
@@ -457,6 +459,12 @@ class DataParallelRouterManager:
                 self._dispatch_tracker.pending[worker_id][sequence].batch_request = forecast.request_metadata(request,self.router)
             except Exception:
                 logger.exception('Cannot record pending forecast metadata; normal dispatch is unchanged')
+        elif getattr(self, '_resource_shadow', None) is not None:
+            try:
+                from .batch_forecast import request_metadata
+                self._dispatch_tracker.pending[worker_id][sequence].batch_request = request_metadata(request, rank)
+            except Exception:
+                logger.exception('Cannot record pending resource metadata; normal dispatch is unchanged')
         self._publish_worker_load(worker_id)
         self._record_dispatch('dispatch_reserved', worker_id, sequence)
         return sequence
@@ -1091,9 +1099,23 @@ class DataParallelRouterManager:
                     shadow_snapshot = capture(self.router, request, self._dispatch_tracker)
                 except Exception:
                     logger.exception('Failed to capture routing shadow state')
+            resource = getattr(self, '_resource_shadow', None)
+            resource_snapshot, resource_started = None, None
+            if resource is not None:
+                try:
+                    from .resource_shadow import capture
+                    resource_started = time.perf_counter()
+                    resource_snapshot = capture(self.router, request, self._dispatch_tracker, resource.run_id)
+                except Exception:
+                    logger.exception('Failed to capture resource shadow state; real routing is unchanged')
             worker_id = self.router.select_worker(adapter_dir) if aware else self.router.select_worker()
             if aware and not self.router.worker_states[worker_id].is_healthy:
                 raise RuntimeError('Refusing dispatch to an unhealthy Worker selected by fallback')
+            if resource_snapshot is not None:
+                try:
+                    resource.record(resource_snapshot, self.router, worker_id, attempt, resource_started)
+                except Exception:
+                    logger.exception('Failed to record resource shadow; real dispatch is unchanged')
             forecast = getattr(self, '_batch_forecast', None)
             if forecast is not None:
                 try:
@@ -1425,6 +1447,8 @@ class DataParallelRouterManager:
                         if getattr(self, '_routing_shadow', None) is not None else None),
                     batch_forecast_settings=(self._batch_forecast.settings
                         if getattr(self, '_batch_forecast', None) is not None else None),
+                    resource_shadow_settings=(self._resource_shadow.settings
+                        if getattr(self, '_resource_shadow', None) is not None else None),
                     routing=dict(w1=config.w1, w2=config.w2, w3=config.w3,
                                  load_metric=config.load_metric, profiled_rank_beta=config.profiled_rank_beta),
                     workers=workers)
@@ -1919,6 +1943,7 @@ class DataParallelRouterManager:
                         tuple(t) for t in message.get('top_k_rwpt_adapters', [])
                     ],
                     batch_forecast_snapshot=message.get('batch_forecast_snapshot'),
+                    resource_snapshot=message.get('resource_snapshot'),
                 )
 
                 if isinstance(self.router, AdapterAwareRouter):
