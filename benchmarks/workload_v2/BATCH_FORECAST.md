@@ -221,5 +221,31 @@ prefill, copied/bounded metadata, strict memory limits, prefill/active accountin
 generation ceilings, failure/cancellation cleanup, paired offline corruption
 checks and managed diagnostic-only lifecycle. The historical v1 summary and all
 comparison rows still reproduce identically. Native model/LoRA preflight uses
-CUDA initialization guards. Real v2 coverage and accuracy require a new user-run
-GPU replay; no routing gain has been established.
+CUDA initialization guards. At this preparation checkpoint v2 GPU acceptance was
+pending; the subsequent user-run result is recorded below.
+
+## Paired v2 GPU Replay (2026-11-17)
+
+Run `run-12faddb435f8463a8e7b2510c7dd4cb4` completed 1440/1440 requests, zero failures,
+978 batches and owned cleanup. Independent offline reproduction matched the paired
+report and details; the then-current 32 source hashes and six artifact hashes
+matched. All 42 GPU samples had no errors or foreign processes. Original evidence
+was not rewritten when later instrumentation changed source identity.
+
+| Same-run metric | Baseline | Busy extension |
+|---|---:|---:|
+| Predictable requests | 273 | 292 |
+| Coverage | 18.96% | 20.28% |
+| Timing within 30%, conditional | 79.49% | 78.42% |
+| Timing within 30%, all requests | 15.07% | 15.90% |
+
+Only 19 forecasts were added; 12 were within 30%, a gain of 0.83 percentage points
+over the full replay. Of the 876 originally busy requests, 524 remained in
+preparation, 261 in finishing, and 91 were projectable; 72 of those still failed
+the next-admission budget. On the same 223 earliest predictable batches, forecast
+MAPE was 24.02% versus 5.25% using future actual shape for post-hoc diagnosis only.
+
+This small exploratory gain does not establish routing readiness. The next
+research prototype deliberately narrows its target to resource-constrained
+post-dispatch pressure/ordering, without exact future batch reconstruction; see
+[RESOURCE_SHADOW.md](RESOURCE_SHADOW.md). Actual routing and frozen parameters stay unchanged.
