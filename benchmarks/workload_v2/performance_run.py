@@ -649,12 +649,15 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
             try:
                 from .resource_shadow import analyze
                 report, details = analyze(output, config, plan, records, receipts['resource_headers'],
-                                          receipts['after']['worker_request_counts'])
+                    receipts['after']['worker_request_counts'], cache_counts=receipts['after'])
                 atomic_write(output/'resource_shadow_summary.json', report)
                 atomic_write(output/'resource_shadow_outcomes.jsonl', details, jsonl=True)
                 summary['resource_shadow'] = {key: report[key] for key in ('status', 'requests',
                     'comparable_coverage', 'actionable_coverage', 'choice_changes', 'choice_change_rate',
                     'risk_distinguishes_candidates', 'fallback_reasons', 'selected_risk_outcomes')}
+                if 'policy' in report:
+                    summary['resource_shadow'].update({key: report[key] for key in ('policy', 'strict_proposals',
+                        'applied_switches', 'switched_cache_transitions', 'actual_admission')})
             except Exception as error:
                 summary.update(status='failed', validation_status='failed')
                 summary['errors'].append(f'Resource shadow validation failed: {type(error).__name__}: {error}')

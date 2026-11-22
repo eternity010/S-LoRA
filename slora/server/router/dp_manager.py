@@ -1108,7 +1108,19 @@ class DataParallelRouterManager:
                     resource_snapshot = capture(self.router, request, self._dispatch_tracker, resource.run_id)
                 except Exception:
                     logger.exception('Failed to capture resource shadow state; real routing is unchanged')
-            worker_id = self.router.select_worker(adapter_dir) if aware else self.router.select_worker()
+            if aware and resource_snapshot is not None and resource.live_comparison is True:
+                def refine_worker(baseline, candidates):
+                    nonlocal resource_snapshot
+                    try:
+                        return resource.refine_worker(resource_snapshot, baseline, candidates)
+                    except Exception:
+                        logger.exception('Resource policy evaluation failed; retaining original selection')
+                        # Leave an evidence gap so a fallback on an internal error cannot pass as a valid trial.
+                        resource_snapshot = None
+                        return baseline
+                worker_id = self.router.select_worker(adapter_dir, refine_worker=refine_worker)
+            else:
+                worker_id = self.router.select_worker(adapter_dir) if aware else self.router.select_worker()
             if aware and not self.router.worker_states[worker_id].is_healthy:
                 raise RuntimeError('Refusing dispatch to an unhealthy Worker selected by fallback')
             if resource_snapshot is not None:

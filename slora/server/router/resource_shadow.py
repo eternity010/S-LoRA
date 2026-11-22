@@ -1,4 +1,4 @@
-"""Default-off resource-budget comparisons; never select or dispatch real work."""
+"""Resource-budget observations and an opt-in, guarded routing comparison."""
 
 import json
 import logging
@@ -15,6 +15,7 @@ from .worker_state import RoutingConfig, WorkerState
 
 PROTOCOL = 'resource-pressure-shadow-v1'
 ENVIRONMENT = 'SLORA_RESOURCE_SHADOW'
+POLICIES = ('baseline', 'resource')
 logger = logging.getLogger(__name__)
 
 
@@ -34,6 +35,7 @@ def validate_settings(settings, config=None):
                 'Invalid resource shadow setting: ' + key)
     require(settings['w2'] > 0 and 0 < settings['max_report_age_s'] <= 5,
             'Invalid resource shadow weight/report age')
+    require('policy' not in settings or settings['policy'] in POLICIES, 'Invalid resource routing policy')
     if config is not None:
         require(config.strategy == 'adapter-aware' and config.load_metric == 'rwpt_active'
                 and config.w3 == 0 and config.w1 == settings['w1'] and config.w2 == settings['w2']
@@ -245,15 +247,37 @@ def evaluate(row, settings):
     # The request increment is common: cancel it before sorting to avoid rounding
     # changing otherwise identical scores. Only the resource candidate set differs.
     proposed = select(eligible, 'baseline_score') if fallback is None else baseline
-    require(row.get('actual_worker', baseline) == baseline, 'Actual selection differs from the unchanged baseline')
+    if 'policy' not in settings:
+        require(row.get('actual_worker', baseline) == baseline,
+                'Actual selection differs from the unchanged baseline')
     return dict(comparable=comparable, fallback_reason=fallback, baseline_worker=baseline,
                 proposed_worker=proposed, choice_changed=proposed != baseline, workers=workers)
+
+
+def policy_decision(row, comparison, policy):
+    """Restrict overrides to known higher-to-lower risk transitions."""
+    require(policy in POLICIES, 'Invalid resource routing policy')
+    baseline = comparison['baseline_worker']
+    if baseline is None:  # Production hot-adapter or health fallback.
+        require('actual_worker' in row, 'Missing actual Worker for routing fallback')
+        baseline = row['actual_worker']
+    proposed = comparison['proposed_worker']
+    workers = comparison['workers']
+    if (not comparison['comparable'] or comparison['fallback_reason'] is not None
+            or not any(row['workers'][wid]['queue_length'] < row['config']['max_queue_length'] for wid in workers)
+            or workers[str(baseline)]['risk']['status'] != 'higher'
+            or workers[str(proposed)]['risk']['status'] != 'lower'):
+        proposed = baseline
+    actual = proposed if policy == 'resource' else baseline
+    return dict(baseline_worker=baseline, proposed_worker=proposed, expected_worker=actual,
+                switched=actual != baseline)
 
 
 class ResourceShadowRecorder:
     def __init__(self, options, router):
         self.settings, self.run_id = options['settings'], options['run_id']
         validate_settings(self.settings, router.config)
+        self.live_comparison = 'policy' in self.settings
         self.path, self.sequence = Path(options['path']), 0
         with self.path.open('x') as f:
             f.write(json.dumps(dict(event='header', protocol=PROTOCOL, run_id=self.run_id,
@@ -264,10 +288,22 @@ class ResourceShadowRecorder:
         value = os.environ.get(ENVIRONMENT)
         return cls(json.loads(value), router) if value else None
 
+    def refine_worker(self, row, baseline, candidates):
+        result = evaluate(row, self.settings)
+        require(result['baseline_worker'] == baseline and set(map(str, candidates)) == set(result['workers']),
+                'Observed candidates differ from production ranking')
+        selected = policy_decision(row, result, self.settings['policy'])['expected_worker']
+        row['comparison'] = result
+        return selected
+
     def record(self, row, router, actual_worker, attempt, started):
         row.update(actual_worker=actual_worker, attempt=attempt,
                    hot_selected=router.stats.hot_adapter_redistributions != row.pop('hot_before'))
-        result = evaluate(row, self.settings)
+        result = row['comparison'] if 'comparison' in row else evaluate(row, self.settings)
+        if self.live_comparison:
+            applied = policy_decision(row, result, self.settings['policy'])
+            require(actual_worker == applied['expected_worker'], 'Actual dispatch differs from the configured policy')
+            row['policy_decision'] = applied
         self.sequence += 1
         row.update(event='decision', sequence=self.sequence, comparison=result,
                    compute_elapsed_s=time.perf_counter()-started)

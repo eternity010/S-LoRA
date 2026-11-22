@@ -6,6 +6,7 @@ from dataclasses import asdict
 import json
 import os
 from pathlib import Path
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -286,6 +287,64 @@ def test_diagnostic_failure_never_resends_or_loses_pending_metadata(manager):
     assert manager._dispatch_tracker.pending[0][1].batch_request['max_output_len']==128
 
 
+@pytest.mark.parametrize('policy,failure,hot,expected', [
+    ('baseline', False, False, 0), ('resource', False, False, 1),
+    ('resource', True, False, 0), ('resource', False, True, 0),
+])
+def test_live_selection_accounts_and_sends_only_to_actual_worker(manager, tmp_path, monkeypatch,
+                                                        policy, failure, hot, expected):
+    config = manager.router.config
+    opts = dict(settings(config.profiled_rank_beta, config.w2), policy=policy)
+    path = tmp_path/'decisions.jsonl'
+    recorder = core.ResourceShadowRecorder(dict(path=path, run_id='run', settings=opts), manager.router)
+    manager._resource_shadow = recorder
+    for s in (state(0, total=896, resident={'adapter':256}, live=640), state(1, total=896, resident={})):
+        s.routing_epoch = manager._routing_epoch
+        s.worker_report_time = time.time()
+        assert manager._dispatch_tracker.accept_report(s)
+        manager._publish_worker_load(s.worker_id)
+    if failure:
+        monkeypatch.setattr(recorder, 'refine_worker', Mock(side_effect=ValueError('bad observation')))
+    if hot:
+        monkeypatch.setattr(manager.router._rate_tracker, 'is_hot', lambda *_: True)
+    asyncio.run(manager.route_request(request()))
+    assert [sender.send_json.await_count for sender in manager.request_senders] == [
+        int(i == expected) for i in range(2)]
+    assert set(manager._dispatch_tracker.pending[expected]) == {1}
+    assert manager._dispatch_tracker.pending[1-expected] == {}
+    assert manager.stats['worker_request_counts'][expected] == 1
+    assert manager.router.stats.worker_request_counts[expected] == 1
+    assert manager.router.stats.cache_hits == int(expected == 0)
+    assert manager.router.stats.cache_misses == int(expected == 1)
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    if failure:
+        assert len(rows) == 1
+    else:
+        assert len(rows) == 2
+        assert rows[1]['actual_worker'] == expected
+        assert rows[1]['policy_decision'] == dict(baseline_worker=0, proposed_worker=0 if hot else 1,
+            expected_worker=expected, switched=expected == 1)
+
+
+@pytest.mark.parametrize('exception', ['unknown', 'all_tight', 'eviction_only', 'all_queues_full'])
+def test_live_policy_keeps_baseline_outside_strict_switch(exception):
+    a, b = state(0, load=100, total=896), state(1, load=200, total=897)
+    if exception == 'unknown':
+        b.resource_snapshot = None
+    elif exception == 'all_tight':
+        b = state(1, load=200, total=896)
+    elif exception == 'eviction_only':
+        b = state(1, total=1400, resident={'r128':512}, load=4000)
+    sample = decision([a, b])
+    if exception == 'all_queues_full':
+        for s in sample['workers'].values():
+            s['queue_length'] = sample['config']['max_queue_length']
+    opts = dict(settings(), policy='resource')
+    comparison = core.evaluate(sample, opts)
+    assert core.policy_decision(sample, comparison, 'resource') == dict(
+        baseline_worker=0, proposed_worker=0, expected_worker=0, switched=False)
+
+
 def test_real_queue_records_only_first_attempt_and_actual_admission(worker_factory,tmp_path):
     worker,_=worker_factory([])
     worker._routing_epoch='epoch'; worker._ack_dispatch_seq=0; worker.gpu_id=0
@@ -332,6 +391,8 @@ def write_evidence(directory,config,plan,records, *, missing=False):
             profiled_rank_beta=config.profiled_rank_beta))
         sample.update(sequence=seq,captured_at=100.+seq)
         sample['comparison']=core.evaluate(sample,opts)
+        if 'policy' in opts:
+            sample['policy_decision']=core.policy_decision(sample,sample['comparison'],opts['policy'])
         decisions.append(sample)
         received=dict(event='received',request=dict(request_meta,dispatch_seq=seq))
         cells=4*r['rank']; peak=r['input_len']+r['output_len']
@@ -412,10 +473,13 @@ def test_normal_runs_suppress_resource_environment(lifecycle,tmp_path,monkeypatc
 
 
 @pytest.mark.parametrize('missing',[False,True])
+@pytest.mark.parametrize('policy',[None, 'baseline', 'resource'])
 def test_managed_resource_probe_requires_admission_coverage_and_never_promotes_performance(
-        lifecycle,tmp_path,monkeypatch,missing):
+        lifecycle,tmp_path,monkeypatch,missing,policy):
     config,plan,_,runner=lifecycle
     opts=settings(config.profiled_rank_beta,config.routing_w2)
+    if policy is not None:
+        opts['policy'] = policy
     plan['resource_shadow']=opts
     plan['identity']=dict(plan['identity'],resource_shadow=opts)
     plan['input_fingerprint']=perf.json_digest(plan['identity'])
@@ -423,6 +487,8 @@ def test_managed_resource_probe_requires_admission_coverage_and_never_promotes_p
     def receipt(*args,**kwargs):
         value=get(*args,**kwargs).json()
         value['performance_snapshot']['resource_shadow_settings']=opts
+        if policy is not None:
+            value.update(cache_hits=0, cache_misses=value['total_requests'])
         return SimpleNamespace(raise_for_status=lambda:None,json=lambda:value)
     runner._local_http.get=receipt
     runner._get_slora_pids=lambda:{'12345','20000','20001'}
@@ -458,6 +524,10 @@ def test_managed_resource_probe_requires_admission_coverage_and_never_promotes_p
         assert result['resource_shadow']['comparable_coverage']==0
         manifest=json.loads((tmp_path/'resource/manifest.json').read_text())
         assert manifest['protocol']=='managed-'+core.PROTOCOL and manifest['resource_artifacts']
+        if policy is not None:
+            assert result['resource_shadow']['policy'] == policy
+            assert result['resource_shadow']['applied_switches'] == 0
+            assert result['resource_shadow']['actual_admission']['requests'] == len(plan['requests'])
 
 
 def test_resource_settings_bound_to_input_identity(prepared):
@@ -484,3 +554,83 @@ def test_probe_cannot_be_combined_with_other_shadow_modes(lifecycle,tmp_path):
     plan['input_fingerprint']=perf.json_digest(plan['identity'])
     with pytest.raises(ValueError,match='cannot be combined'):
         execute(lifecycle,tmp_path/'mixed')
+
+
+@pytest.mark.parametrize('damage', ['actual', 'policy_row', 'cache_receipt'])
+def test_ab_analysis_rejects_inconsistent_dispatch_or_accounting(evidence, damage):
+    directory,config,plan,records,_,counts = evidence
+    plan['resource_shadow'] = dict(plan['resource_shadow'], policy='resource')
+    write_evidence(directory,config,plan,records)
+    headers = bench.read_headers(directory, config, plan['resource_shadow'], 'run', 12345)
+    cache = dict(cache_hits=0, cache_misses=len(records), cache_unknowns=0)
+    if damage == 'cache_receipt':
+        cache.update(cache_hits=1, cache_misses=len(records)-1)
+    else:
+        path = directory/'resource_shadow.jsonl'
+        rows = [json.loads(line) for line in path.open()]
+        if damage == 'actual':
+            rows[1]['actual_worker'] = 1
+        else:
+            rows[1]['policy_decision']['switched'] = True
+        path.write_text(''.join(json.dumps(row)+'\n' for row in rows))
+    with pytest.raises(ValueError, match='A/B'):
+        bench.analyze(directory, config, plan, records, headers, counts, cache_counts=cache)
+
+
+@pytest.fixture
+def ab_dirs(assets, tmp_path):
+    dirs = []
+    for policy, ttft, switches in [('baseline', .5, 0), ('resource', .4, 2)]:
+        _, plan, _ = bench.prepare(assets[0], 'trace.jsonl', tokenizer=Tokenizer(), policy=policy)
+        arm = tmp_path/policy
+        arm.mkdir()
+        n = plan['trace']['requests']
+        diagnostic = dict(status='passed', requests=n, policy=policy, strict_proposals=2,
+            applied_switches=switches, switched_cache_transitions={},
+            actual_admission=dict(admission_delay_p90_ms=10, first_memory_rejections=5))
+        artifact = arm/'resource_shadow_summary.json'
+        artifact.write_text(json.dumps(diagnostic))
+        manifest = dict(run_id=policy, plan=plan, resource_shadow=plan['resource_shadow'],
+            source_sha256={'code':'same'}, packages={}, cache_protocol='fresh-server-cold-adapter-cache',
+            measured_logs={'resource_shadow':True}, gpu_observation={'interval_s':5},
+            gpu_inventory=[dict(index=str(i), uuid=f'gpu-{i}') for i in range(2)],
+            resource_artifacts={artifact.name:{'sha256':bench.sha256(artifact)}})
+        summary = dict(status='completed', phase='finished', validation_status='passed',
+            diagnostic_result=True, cleanup_confirmed=True, performance_result=False, run_id=policy,
+            resource_shadow=diagnostic, client=dict(completed_requests=n, failed_requests=0),
+            diagnostic_client_metrics=dict(p90_ttft_s=ttft, throughput_rps=8., cache_hit_rate=.9))
+        for name, data in (('manifest.json', manifest), ('summary.json', summary)):
+            (arm/name).write_text(json.dumps(data))
+        dirs.append(arm)
+    return dirs
+
+
+def test_compare_completed_arms_uses_the_full_population(ab_dirs):
+    result = bench.compare_runs(*ab_dirs)
+    assert not result['performance_result']
+    assert result['resource_minus_baseline']['p90_ttft_s'] == pytest.approx(-.1)
+    assert result['arms']['baseline']['applied_switches'] == 0
+    assert result['arms']['resource']['applied_switches'] == 2
+
+
+@pytest.mark.parametrize('damage', ['gpu_inventory', 'measured_logs', 'source_sha256', 'incomplete', 'artifact'])
+def test_compare_rejects_unmatched_or_invalid_arms(ab_dirs, damage):
+    arm = ab_dirs[1]
+    if damage == 'incomplete':
+        path = arm/'summary.json'
+        data = json.loads(path.read_text())
+        data['cleanup_confirmed'] = False
+    elif damage == 'artifact':
+        path = arm/'resource_shadow_summary.json'
+        data = json.loads(path.read_text())
+        data['applied_switches'] = 10
+    else:
+        path = arm/'manifest.json'
+        data = json.loads(path.read_text())
+        if damage == 'gpu_inventory':
+            data[damage][0]['uuid'] = 'another-gpu'
+        else:
+            data[damage]['changed'] = True
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        bench.compare_runs(*ab_dirs)

@@ -295,12 +295,13 @@ class AdapterAwareRouter:
 
         return score
 
-    def select_worker(self, adapter_dir: str) -> int:
+    def select_worker(self, adapter_dir: str, *, refine_worker=None) -> int:
         """
         选择最佳 Worker
         
         Args:
             adapter_dir: 请求的 Adapter 目录
+            refine_worker: Optional callback receiving the default Worker and ranked candidates.
             
         Returns:
             选中的 Worker ID
@@ -379,6 +380,12 @@ class AdapterAwareRouter:
         
         selected_worker_id = scores[0][0]
         selected_score = scores[0][1]
+        if refine_worker is not None:
+            worker_ids = tuple(wid for wid, _, _ in scores)
+            refined = refine_worker(selected_worker_id, worker_ids)
+            if refined in worker_ids:
+                selected_worker_id = refined
+                selected_score = scores[worker_ids.index(refined)][1]
         
         # 记录统计
         selected_state = self.worker_states[selected_worker_id]

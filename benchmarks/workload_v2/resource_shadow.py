@@ -1,4 +1,4 @@
-"""Managed resource-pressure diagnostics with unchanged real RWPT routing."""
+"""Managed resource-pressure diagnostics and instrumented routing A/B."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -7,18 +7,20 @@ from pathlib import Path
 
 import numpy as np
 
-from slora.server.router.resource_shadow import PROTOCOL, evaluate, validate_settings
+from slora.server.router.resource_shadow import POLICIES, PROTOCOL, evaluate, policy_decision, validate_settings
 from . import functional_replay
 from .common import read_jsonl, sha256
 from .performance_replay import finite, json_digest, prepare_plan, require, validate_plan
 
 
-def prepare(dataset, trace, gpu_ids='0,1', *, cpu_adapter_cache=False, tokenizer=None):
+def prepare(dataset, trace, gpu_ids='0,1', *, cpu_adapter_cache=False, tokenizer=None, policy=None):
     config, plan, tokenizer = prepare_plan(dataset, trace, gpu_ids, beta=.00954, w2=.4,
         num_token=15000, cpu_adapter_cache=cpu_adapter_cache, tokenizer=tokenizer)
     settings = dict(protocol=PROTOCOL, budget_model='all-known-outstanding-v1',
         max_requests=64, max_report_age_s=.5, beta=config.profiled_rank_beta,
         w1=config.routing_w1, w2=config.routing_w2)
+    if policy is not None:
+        settings['policy'] = policy
     validate_settings(settings)
     root = Path(__file__).resolve().parents[2]
     sources = dict(plan['identity']['client_source_sha256'])
@@ -63,9 +65,10 @@ def metadata_matches(request, record):
             and request.get('max_output_len') == record['output_len'])
 
 
-def analyze(directory, config, plan, records, headers, worker_counts):
+def analyze(directory, config, plan, records, headers, worker_counts, *, cache_counts=None):
     directory = Path(directory)
     settings, run_id = plan['resource_shadow'], headers['router']['run_id']
+    policy = settings.get('policy')
     require(read_headers(directory, config, settings, run_id, headers['router']['pid']) == headers,
             'Resource evidence headers changed')
     expected = {r['request_id']: r for r in records}
@@ -78,6 +81,14 @@ def analyze(directory, config, plan, records, headers, worker_counts):
             'Resource client evidence differs from the frozen trace')
     rows = read_jsonl(directory/'resource_shadow.jsonl')[1:]
     decisions, counts, fallbacks, unknowns, compute = {}, Counter(), Counter(), Counter(), []
+    policy_counts, actual_cache_counts, cache_transitions = Counter(), Counter(), Counter()
+
+    def cache_outcome(row, wid):
+        state = row['workers'][str(wid)]
+        if not state['cache_state_valid']:
+            return 'cache_unknowns'
+        return 'cache_hits' if row['request']['adapter_dir'] in state['cached_adapters'] else 'cache_misses'
+
     for seq, row in enumerate(rows, 1):
         rid = row['request']['request_id']
         require(row.get('event') == 'decision' and row.get('protocol') == PROTOCOL
@@ -90,6 +101,17 @@ def analyze(directory, config, plan, records, headers, worker_counts):
                 and row['compute_elapsed_s'] >= 0, 'Invalid resource decision timing/Worker')
         result = evaluate(row, settings)
         require(result == row['comparison'], 'Resource decision does not reproduce')
+        if policy is not None:
+            applied = policy_decision(row, result, policy)
+            require(applied == row.get('policy_decision') and applied['expected_worker'] == row['actual_worker'],
+                    'Recorded dispatch does not match resource A/B policy')
+            policy_counts['strict_proposals'] += applied['proposed_worker'] != applied['baseline_worker']
+            policy_counts['applied_switches'] += applied['switched']
+            actual_cache_counts[cache_outcome(row, row['actual_worker'])] += 1
+            if applied['switched']:
+                old = cache_outcome(row, applied['baseline_worker'])
+                new = cache_outcome(row, row['actual_worker'])
+                cache_transitions[old+'->'+new] += 1
         counts['comparable_decisions'] += result['comparable']
         counts['actionable_decisions'] += result['comparable'] and result['fallback_reason'] is None
         counts['choice_changes'] += result['choice_changed']
@@ -104,6 +126,10 @@ def analyze(directory, config, plan, records, headers, worker_counts):
         decisions[rid] = row
         compute.append(row['compute_elapsed_s']*1000)
     require(set(decisions) == set(expected), 'Resource decisions do not cover the full replay')
+    if policy is not None and cache_counts is not None:
+        require(all(actual_cache_counts[key] == cache_counts[key]
+                    for key in ('cache_hits', 'cache_misses', 'cache_unknowns')),
+                'Router cache counters do not match the actual A/B selections')
     for row in rows:
         for wid, state in row['workers'].items():
             snapshot = state.get('resource_snapshot') or {}
@@ -187,6 +213,10 @@ def analyze(directory, config, plan, records, headers, worker_counts):
             first_batch_token_rejection=not attempt['batch_tokens_allowed'],
             receive_to_first_attempt_ms=max(0, attempt['timestamp']-received['timestamp'])*1000,
             receive_to_admission_ms=max(0, admitted['timestamp']-received['timestamp'])*1000)
+        if policy is not None:
+            applied = decision['policy_decision']
+            detail.update(baseline_worker=applied['baseline_worker'], proposed_worker=applied['proposed_worker'],
+                          applied_switch=applied['switched'])
         cohorts[risk].append(detail)
         details.append(detail)
     def summarize(selected):
@@ -195,7 +225,7 @@ def analyze(directory, config, plan, records, headers, worker_counts):
             first_batch_token_rejections=sum(r['first_batch_token_rejection'] for r in selected),
             admission_delay_p50_ms=float(np.median([r['receive_to_admission_ms'] for r in selected])),
             admission_delay_p90_ms=float(np.percentile([r['receive_to_admission_ms'] for r in selected], 90)))
-    return dict(status='passed', protocol=PROTOCOL, performance_result=False, requests=len(records),
+    summary = dict(status='passed', protocol=PROTOCOL, performance_result=False, requests=len(records),
         comparable_decisions=counts['comparable_decisions'], comparable_coverage=counts['comparable_decisions']/len(records),
         actionable_decisions=counts['actionable_decisions'], actionable_coverage=counts['actionable_decisions']/len(records),
         choice_changes=counts['choice_changes'], choice_change_rate=counts['choice_changes']/len(records),
@@ -210,7 +240,66 @@ def analyze(directory, config, plan, records, headers, worker_counts):
             'Admission outcomes exist only for the actually selected Worker, not the counterfactual choice',
             'Outcome cohorts are descriptive under unchanged routing; differences do not establish causal accuracy',
             'Requested maximum output length is a budget input, not the future true generation length',
-            'Unknown/all-tight states fall back; bounded metadata, stale reports and logging perturbations remain']), details
+            'Unknown/all-tight states fall back; bounded metadata, stale reports and logging perturbations remain'])
+    if policy is not None:
+        summary.update(policy=policy, strict_proposals=policy_counts['strict_proposals'],
+            applied_switches=policy_counts['applied_switches'], switched_cache_transitions=dict(cache_transitions),
+            actual_admission=summarize(details))
+        summary['limitations'][4] = (
+            'Outcome cohorts are descriptive within each executed policy; compare the full request population')
+    return summary, details
+
+
+def compare_runs(baseline_dir, resource_dir):
+    arms, matches = {}, []
+    for policy, directory in zip(POLICIES, (baseline_dir, resource_dir)):
+        directory = Path(directory)
+        manifest = json.loads((directory/'manifest.json').read_text())
+        summary = json.loads((directory/'summary.json').read_text())
+        plan = manifest['plan']
+        validate_plan(plan)
+        settings = plan['resource_shadow']
+        require(settings.get('policy') == policy and manifest['resource_shadow'] == settings
+                and summary['resource_shadow']['policy'] == policy
+                and manifest['run_id'] == summary['run_id']
+                and summary['status'] == 'completed' and summary['phase'] == 'finished'
+                and summary['validation_status'] == 'passed' and summary['diagnostic_result'] is True
+                and summary['cleanup_confirmed'] is True and summary['performance_result'] is False,
+                'Expected a completed, validated instrumented ' + policy + ' arm')
+        evidence_name = 'resource_shadow_summary.json'
+        require(sha256(directory/evidence_name) == manifest['resource_artifacts'][evidence_name]['sha256'],
+                'Resource summary artifact hash differs')
+        evidence = json.loads((directory/evidence_name).read_text())
+        require(evidence['status'] == 'passed'
+                and all(evidence[key] == value for key, value in summary['resource_shadow'].items()),
+                'Resource summary and verified evidence differ')
+        n = evidence['requests']
+        require(n == plan['trace']['requests'] == summary['client']['completed_requests']
+                and summary['client']['failed_requests'] == 0, 'Incomplete A/B arm')
+        identity = dict(plan['identity'], resource_shadow={k: v for k, v in settings.items() if k != 'policy'})
+        ids = identity['config']['gpu_ids'].split(',')
+        inventory = {gpu['index']: gpu for gpu in manifest['gpu_inventory']}
+        matches.append(dict(identity=identity, source_sha256=manifest['source_sha256'],
+            packages=manifest['packages'], cache_protocol=manifest['cache_protocol'],
+            logs=manifest['measured_logs'], gpu_observation=manifest['gpu_observation'],
+            devices=[inventory[wid] for wid in ids]))
+        metrics = summary['diagnostic_client_metrics']
+        admission = evidence['actual_admission']
+        arms[policy] = dict(run_id=manifest['run_id'], requests=n,
+            p90_ttft_s=metrics['p90_ttft_s'], throughput_rps=metrics['throughput_rps'],
+            cache_hit_rate=metrics['cache_hit_rate'], admission_p90_ms=admission['admission_delay_p90_ms'],
+            first_memory_rejection_rate=admission['first_memory_rejections']/n,
+            strict_proposals=evidence['strict_proposals'], applied_switches=evidence['applied_switches'],
+            switched_cache_transitions=evidence['switched_cache_transitions'])
+    require(matches[0] == matches[1], 'A/B inputs, source, logging or physical GPUs differ')
+    require(arms['baseline']['run_id'] != arms['resource']['run_id'], 'A/B arms must be separate server runs')
+    delta = {}
+    for key in ('p90_ttft_s', 'throughput_rps', 'admission_p90_ms', 'cache_hit_rate', 'first_memory_rejection_rate'):
+        a, b = (arms[policy][key] for policy in POLICIES)
+        delta[key] = b-a if a is not None and b is not None else None
+    return dict(status='matched_instrumented_pair', performance_result=False, arms=arms,
+                resource_minus_baseline=delta, primary_metric='p90_ttft_s',
+                note='Exploratory comparison with matched instrumentation; verify order effects with B then A.')
 
 
 def main(argv=None):
@@ -219,12 +308,19 @@ def main(argv=None):
     parser.add_argument('--trace', default='traces/w02_seed2027_production_reference_8rps.jsonl')
     parser.add_argument('--gpu-ids', default='0,1')
     parser.add_argument('--cpu-adapter-cache', action='store_true')
+    parser.add_argument('--policy', choices=POLICIES, help='Execute one instrumented A/B arm; omit for legacy shadow only')
     parser.add_argument('--output-root', type=Path, default=Path('/home/hzheng/rankflow-results/diagnostics'))
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument('--dry-run', action='store_true')
     modes.add_argument('--run', action='store_true')
+    modes.add_argument('--compare', nargs=2, type=Path, metavar=('BASELINE_DIR', 'RESOURCE_DIR'),
+                       help='Validate and compare two completed instrumented arms offline')
     args = parser.parse_args(argv)
-    config, plan, tokenizer = prepare(args.dataset, args.trace, args.gpu_ids, cpu_adapter_cache=args.cpu_adapter_cache)
+    if args.compare is not None:
+        print(json.dumps(compare_runs(*args.compare), indent=2, allow_nan=False))
+        return 0
+    config, plan, tokenizer = prepare(args.dataset, args.trace, args.gpu_ids,
+        cpu_adapter_cache=args.cpu_adapter_cache, policy=args.policy)
     if args.run:
         from .performance_run import run
         return run(config, plan, tokenizer, output_root=args.output_root)[1]
