@@ -204,7 +204,8 @@ def capture(router, request, tracker, run_id):
                              for seq, r in entries.items()]
     return dict(protocol=PROTOCOL, run_id=run_id, request=request_metadata(
         request, router.get_adapter_rank(request['adapter_dir'])), workers=states, pending=pending,
-        captured_at=time.time(), routing_epoch=tracker.epoch, capacity=router._capacity,
+        captured_at=time.time(), routing_epoch=tracker.epoch,
+        capacity=router.capacity_for_metric(),
         config=dict(vars(router.config)), worker_order=list(router.worker_states),
         snapshot_point='before_selection_and_reservation', hot_before=router.stats.hot_adapter_redistributions)
 
@@ -213,7 +214,8 @@ def evaluate(row, settings):
     from .adapter_aware_router import AdapterAwareRouter
     config = RoutingConfig(**row['config'])
     validate_settings(settings, config)
-    require(row['capacity'] == config.batch_max_tokens and row['capacity'] > 0, 'Wrong pressure normalization')
+    require(row['capacity'] == config.rwpt_capacity and row['capacity'] > 0,
+            'Wrong RWPT pressure normalization')
     view = object.__new__(AdapterAwareRouter)
     view.config, view._capacity = config, row['capacity']
     order = row['worker_order']

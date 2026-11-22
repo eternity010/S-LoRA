@@ -52,7 +52,8 @@ def capture(router, request, tracker):
         adapter_dir=request.get('adapter_dir', ''), prompt_len=len(request['prompt_ids']),
         request_rank=router.get_adapter_rank(request.get('adapter_dir', '')),
         captured_at=time.time(), snapshot_point='before_selection_and_reservation',
-        capacity=router._capacity, config=asdict(router.config), worker_order=list(router.worker_states),
+        capacity=router.capacity_for_metric(), config=asdict(router.config),
+        worker_order=list(router.worker_states),
         routing_epoch=tracker.epoch, workers=states, hot_before=router.stats.hot_adapter_redistributions)
 
 
@@ -63,8 +64,10 @@ def evaluate(snapshot, settings):
     config = RoutingConfig(**snapshot['config'])
     validate_settings(settings, config)
     capacity = snapshot['capacity']
+    expected_capacity = (config.rwpt_capacity if config.load_metric in ('rwpt', 'rwpt_active')
+                         else float(config.batch_max_tokens))
     if (type(capacity) not in (int, float) or not math.isfinite(capacity)
-            or capacity <= 0 or capacity != config.batch_max_tokens):
+            or capacity <= 0 or capacity != expected_capacity):
         raise ValueError('Invalid shadow capacity')
     order = snapshot['worker_order']
     if (not order or len(set(order)) != len(order)
@@ -100,6 +103,7 @@ def evaluate(snapshot, settings):
     policies = {}
     for metric, weight in zip(METRICS, (settings['tc_w2'], settings['rwpt_w2'])):
         view.config = replace(config, load_metric=metric, w2=weight)
+        metric_capacity = view.capacity_for_metric(metric)
         workers = {}
         for wid in candidates:
             state = view.worker_states[wid]
@@ -107,8 +111,8 @@ def evaluate(snapshot, settings):
                     if metric == METRICS[0] else
                     state.pending_prefill_tokens + state.prefilling_rwpt_tokens + state.active_rwpt_tokens)
             bonus = config.w1 if state.has_adapter(snapshot['adapter_dir']) else 0.0
-            workers[str(wid)] = dict(load=load, pressure=load / capacity,
-                load_penalty=weight * (load / capacity), cache_bonus=bonus,
+            workers[str(wid)] = dict(load=load, pressure=load / metric_capacity,
+                load_penalty=weight * (load / metric_capacity), cache_bonus=bonus,
                 score=view.calculate_score(wid, snapshot['adapter_dir']))
         ranked = sorted(candidates, key=lambda wid: (-workers[str(wid)]['score'],
                                                      view.worker_states[wid].queue_length))

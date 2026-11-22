@@ -41,6 +41,7 @@ class ExperimentConfig:
 
     # Memory parameters
     max_lora_ratio: float = 0.2  # Max LoRA memory ratio (0-1)
+    routing_capacity: Optional[float] = None  # Calibrated RWPT pressure capacity
     
     # Load metric ablation
     load_metric: str = "rwpt"  # queue_length | token_count[_active] | rwpt[_active]
@@ -108,6 +109,9 @@ class ExperimentConfig:
 
         if not 0.0 < self.max_lora_ratio < 1.0:
             raise ValueError(f"max_lora_ratio must be in (0, 1), got {self.max_lora_ratio}")
+        if (self.routing_capacity is not None
+                and (not math.isfinite(self.routing_capacity) or self.routing_capacity <= 0)):
+            raise ValueError("routing_capacity must be finite and positive or None")
         
         if self.load_metric not in (
             "queue_length", "token_count", "token_count_active", "rwpt", "rwpt_active"
@@ -137,6 +141,9 @@ class ExperimentConfig:
             "--max-lora-ratio", str(self.max_lora_ratio),
             "--profiled-rank-beta", str(self.profiled_rank_beta),
         ]
+
+        if self.routing_capacity is not None:
+            args.extend(["--routing-capacity", str(self.routing_capacity)])
         
         if self.routing_strategy == "adapter-aware":
             args.extend([

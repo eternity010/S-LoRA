@@ -134,6 +134,19 @@ def check_snapshot(stats, config, plan, run_id, barrier_wall, *, expected_count,
     routing = snapshot.get('routing', {})
     require(routing.get('profiled_rank_beta') == config.profiled_rank_beta
             and routing.get('load_metric') == config.load_metric, 'Server beta/load metric differs')
+    if 'routing_capacity' in routing:
+        require(routing['routing_capacity'] == config.routing_capacity,
+                'Server routing capacity differs')
+    else:
+        require(config.routing_capacity is None, 'Server omitted configured routing capacity')
+    if 'capacity' in routing:
+        require(finite(routing['capacity']) and routing['capacity'] > 0,
+                'Server pressure capacity is invalid')
+        if config.routing_capacity is not None and config.load_metric in ('rwpt', 'rwpt_active'):
+            require(routing['capacity'] == config.routing_capacity,
+                    'Server pressure capacity differs')
+    else:
+        require(config.routing_capacity is None, 'Server omitted configured pressure capacity')
     if config.routing_strategy == 'adapter-aware':
         require(all(routing.get(key) == getattr(config, 'routing_' + key) for key in ('w1', 'w2', 'w3')),
                 'Applied routing weights differ')
@@ -303,7 +316,8 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
         from slora.server.router.resource_shadow import validate_settings
         from slora.server.router.worker_state import RoutingConfig
         validate_settings(resource_shadow, RoutingConfig(strategy=config.routing_strategy, load_metric=config.load_metric,
-            w1=config.routing_w1, w2=config.routing_w2, w3=config.routing_w3, profiled_rank_beta=config.profiled_rank_beta))
+            w1=config.routing_w1, w2=config.routing_w2, w3=config.routing_w3,
+            profiled_rank_beta=config.profiled_rank_beta, routing_capacity=config.routing_capacity))
         require(shadow is None and batch_diagnostics is None and batch_forecast is None and w2_values is None,
                 'Resource shadow cannot be combined with other probes or w2 sweeps')
     if batch_forecast is not None:
@@ -323,7 +337,8 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
         from slora.server.router.worker_state import RoutingConfig
         validate_settings(shadow, RoutingConfig(strategy=config.routing_strategy,
             load_metric=config.load_metric, w1=config.routing_w1, w2=config.routing_w2,
-            w3=config.routing_w3, profiled_rank_beta=config.profiled_rank_beta))
+            w3=config.routing_w3, profiled_rank_beta=config.profiled_rank_beta,
+            routing_capacity=config.routing_capacity))
         require(w2_values is None, 'Routing shadow diagnostics do not support w2 sweeps')
     variants = prepare_w2_sweep(config, plan, w2_values) if w2_values is not None else [(config, plan)]
     sweeping = w2_values is not None

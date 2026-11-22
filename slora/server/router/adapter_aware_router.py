@@ -127,7 +127,7 @@ class AdapterAwareRouter:
         adapter_ranks: Adapter 到 rank 的映射（用于 Rank-Aware Routing）
         stats: 路由统计信息
         profiled_rank_beta: 离线 profiling 得到的 LoRA rank 成本系数
-        _capacity: 归一化容量（KV Cache token 容量）
+        _capacity: RWPT 归一化容量（未配置时回退到 batch_max_tokens）
         _decode_cost_alpha: Decode 序列负载折算系数 α
     
     Requirements: 2.1, 2.2, 3.1, 3.2, 3.3, 3.4, 4.2, 4.3, 4.4, 4.5
@@ -178,9 +178,10 @@ class AdapterAwareRouter:
         self._stats_log_interval = 10.0  # 每 10 秒输出一次统计
         
         # RWPT parameters (Requirements: 4.2)
-        # RWPT 归一化分母：用 batch_max_tokens（单次 prefill 批次容量）而非 max_total_token_num（KV Cache 总槽位）
-        # 物理意义：RWPT/batch_max_tokens ≈ "排队批次数"（Expected Batches to Process）
-        self._capacity = self.config.batch_max_tokens
+        # RWPT uses a calibrated pressure capacity when supplied. Legacy runs
+        # fall back to batch_max_tokens; raw-token metrics retain their old
+        # denominator and are not mixed with RWPT units.
+        self._capacity = self.config.rwpt_capacity
         # decode_cost_alpha: None means waiting for Worker profiling, fallback to 0.1
         self._decode_cost_alpha = self.config.decode_cost_alpha if self.config.decode_cost_alpha is not None else 0.1
         
@@ -189,7 +190,14 @@ class AdapterAwareRouter:
                    f"strategy={self.config.strategy}, w1={self.config.w1}, w2={self.config.w2}, "
                    f"w3={self.config.w3}, load_metric={self.config.load_metric}, "
                    f"profiled_rank_beta={self.config.profiled_rank_beta:.6f}, "
-                   f"capacity(batch_max_tokens)={self._capacity}, decode_cost_alpha={alpha_status}")
+                   f"capacity(rwpt)={self._capacity}, decode_cost_alpha={alpha_status}")
+
+    def capacity_for_metric(self, metric: Optional[str] = None) -> float:
+        """Return the normalization denominator for a routing load metric."""
+        metric = metric or self.config.load_metric
+        if metric in ('rwpt', 'rwpt_active'):
+            return self.config.rwpt_capacity
+        return float(self.config.batch_max_tokens)
     
     def calculate_score(self, worker_id: int, adapter_dir: str) -> float:
         """
@@ -222,6 +230,7 @@ class AdapterAwareRouter:
 
         # Load penalty — 根据 load_metric 分支
         metric = self.config.load_metric
+        capacity = self.capacity_for_metric(metric)
         load_value = 0.0  # 用于评分分解日志
         load_pressure = 0.0
 
@@ -233,7 +242,7 @@ class AdapterAwareRouter:
         elif metric == 'token_count':
             # Variant B: token 级负载，仅 prefill token（无 rank 加权，无 decode 折算）
             raw = state.pending_raw_tokens
-            load_pressure = raw / self._capacity if self._capacity > 0 else 0.0
+            load_pressure = raw / capacity if capacity > 0 else 0.0
             load_value = self.config.w2 * load_pressure
             logger.debug(f"Worker {worker_id} token_count: raw={raw}, "
                         f"load_pressure={load_pressure:.4f}")
@@ -243,7 +252,7 @@ class AdapterAwareRouter:
                 state.pending_raw_tokens + state.prefilling_raw_tokens
                 + state.current_batch_prompt_tokens
             )
-            load_pressure = raw / self._capacity if self._capacity > 0 else 0.0
+            load_pressure = raw / capacity if capacity > 0 else 0.0
             load_value = self.config.w2 * load_pressure
             logger.debug(
                 f"Worker {worker_id} active-aware token_count: raw={raw}, "
@@ -258,7 +267,7 @@ class AdapterAwareRouter:
                 state.pending_prefill_tokens + state.prefilling_rwpt_tokens
                 + state.active_rwpt_tokens
             )
-            load_pressure = rwpt / self._capacity if self._capacity > 0 else 0.0
+            load_pressure = rwpt / capacity if capacity > 0 else 0.0
             load_value = self.config.w2 * load_pressure
             logger.debug(f"Worker {worker_id} active-aware RWPT: rwpt={rwpt}, "
                         f"waiting={state.pending_prefill_tokens}, "
@@ -269,7 +278,7 @@ class AdapterAwareRouter:
         else:  # 'rwpt' (默认)
             # Variant C: RWPT — rank 加权的 prefill token 数（无 decode 折算）
             rwpt = state.pending_prefill_tokens
-            load_pressure = rwpt / self._capacity if self._capacity > 0 else 0.0
+            load_pressure = rwpt / capacity if capacity > 0 else 0.0
             load_value = self.config.w2 * load_pressure
             logger.debug(f"Worker {worker_id} RWPT: rwpt={rwpt}, "
                         f"prefill_tokens={state.pending_prefill_tokens}, "

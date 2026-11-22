@@ -101,3 +101,20 @@ python -m benchmarks.workload_v2.capacity_sweep \
 The machine-readable result is emitted as
 `phase_points.json`; `capacity_calibration` converts it into an auditable
 profile using `--method last-stable`.
+
+To enable this profile in a RankFlow replay, pass it explicitly:
+
+```bash
+python -m benchmarks.workload_v2.performance_replay \
+  --run \
+  --routing-strategy adapter-aware \
+  --load-metric rwpt_active \
+  --beta 0.00954 \
+  --w1 1.0 --w2 0.4 \
+  --routing-capacity 132284 \
+  ...
+```
+
+When the option is omitted, the implementation keeps the legacy
+`batch_max_tokens` normalization so existing TC and RWPT experiments remain
+reproducible.

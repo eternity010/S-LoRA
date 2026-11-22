@@ -63,6 +63,8 @@ if __name__ == "__main__":
                         help="模型隐藏层维度，仅保留用于模型元数据和向后兼容")
     parser.add_argument("--decode-cost-alpha", type=float, default=None,
                         help="Decode 序列负载折算系数 (默认: None, 由 Worker 运行时 profiling 自动测量)")
+    parser.add_argument("--routing-capacity", type=float, default=None,
+                        help="RWPT pressure capacity; defaults to batch_max_tokens for compatibility")
     
     # 热门 Adapter 主动复制相关参数
     parser.add_argument("--enable-replication", action="store_true",
@@ -171,6 +173,8 @@ if __name__ == "__main__":
             cmd += f" --hidden-dim {args.hidden_dim}"
         if args.decode_cost_alpha is not None:
             cmd += f" --decode-cost-alpha {args.decode_cost_alpha}"
+        if args.routing_capacity is not None:
+            cmd += f" --routing-capacity {args.routing_capacity}"
 
         # 添加热门 Adapter 主动复制参数
         if args.enable_replication:

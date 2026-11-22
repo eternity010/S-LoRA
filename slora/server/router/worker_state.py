@@ -9,6 +9,7 @@ Requirements: 1.1, 1.2, 6.1-6.5
 
 from dataclasses import dataclass, field
 from typing import Set, Dict, Optional, List, Tuple
+import math
 import time
 
 from slora.server.router.rwpt import DEFAULT_PROFILED_RANK_BETA
@@ -347,7 +348,8 @@ class RoutingConfig:
     hidden_dim: int = 4096             # Retained for model metadata/backward compatibility
     decode_cost_alpha: float = None     # Decode 序列负载折算系数（None 时由 Worker profiling 自动测量）
     max_total_token_num: int = 6000    # KV Cache capacity in tokens (from --max_total_token_num)
-    batch_max_tokens: int = 1000       # 单次 prefill 批次最大 token 数，RWPT 归一化分母
+    batch_max_tokens: int = 1000       # 单次 prefill 批次上限
+    routing_capacity: Optional[float] = None  # Calibrated RWPT pressure capacity
     # Load metric ablation
     load_metric: str = 'rwpt'          # 负载度量: queue_length | token_count[_active] | rwpt[_active]
     
@@ -394,6 +396,11 @@ class RoutingConfig:
             raise ValueError(f"max_total_token_num must be positive, got {self.max_total_token_num}")
         if self.batch_max_tokens <= 0:
             raise ValueError(f"batch_max_tokens must be positive, got {self.batch_max_tokens}")
+        if (self.routing_capacity is not None
+                and (not math.isfinite(self.routing_capacity) or self.routing_capacity <= 0)):
+            raise ValueError(
+                f"routing_capacity must be finite and positive or None, got {self.routing_capacity}"
+            )
         if self.load_metric not in self.VALID_LOAD_METRICS:
             raise ValueError(f"Invalid load_metric: {self.load_metric}. Must be one of {self.VALID_LOAD_METRICS}")
     
@@ -406,6 +413,12 @@ class RoutingConfig:
     def heartbeat_timeout_sec(self) -> float:
         """心跳超时（秒）"""
         return self.heartbeat_timeout_ms / 1000.0
+
+    @property
+    def rwpt_capacity(self) -> float:
+        """Return the RWPT normalization capacity, preserving legacy defaults."""
+        return float(self.routing_capacity if self.routing_capacity is not None
+                     else self.batch_max_tokens)
     
     def to_dict(self) -> dict:
         """转换为字典格式"""
@@ -425,6 +438,7 @@ class RoutingConfig:
             'decode_cost_alpha': self.decode_cost_alpha,
             'max_total_token_num': self.max_total_token_num,
             'batch_max_tokens': self.batch_max_tokens,
+            'routing_capacity': self.routing_capacity,
             'load_metric': self.load_metric,
         }
     
@@ -449,5 +463,6 @@ class RoutingConfig:
             decode_cost_alpha=data.get('decode_cost_alpha', None),
             max_total_token_num=data.get('max_total_token_num', 6000),
             batch_max_tokens=data.get('batch_max_tokens', 1000),
+            routing_capacity=data.get('routing_capacity'),
             load_metric=data.get('load_metric', 'rwpt'),
         )

@@ -351,6 +351,7 @@ class DataParallelRouterManager:
             hot_adapter_threshold=getattr(self.args, 'hot_adapter_threshold', 1e9),
             max_total_token_num=getattr(self.args, 'max_total_token_num', 6000),
             batch_max_tokens=getattr(self.args, 'batch_max_tokens', 1000),
+            routing_capacity=getattr(self.args, 'routing_capacity', None),
             profiled_rank_beta=getattr(
                 self.args, 'profiled_rank_beta', DEFAULT_PROFILED_RANK_BETA
             ),
@@ -368,7 +369,7 @@ class DataParallelRouterManager:
         routing_config = self._get_routing_config()
         self.replica_manager = ReplicaManager(
             num_workers=self.num_workers,
-            capacity=float(routing_config.batch_max_tokens),
+            capacity=routing_config.rwpt_capacity,
             w1=routing_config.w1,
             w2=routing_config.w2,
             patrol_interval_sec=getattr(self.args, 'patrol_interval_sec', 1.0),
@@ -507,8 +508,9 @@ class DataParallelRouterManager:
             prompt_len = None
 
         routing_config = getattr(self.router, 'config', None)
-        capacity = getattr(self.router, '_capacity', 0)
         load_metric = getattr(routing_config, 'load_metric', 'rwpt') if routing_config else 'rwpt'
+        capacity = (self.router.capacity_for_metric(load_metric)
+                    if isinstance(self.router, AdapterAwareRouter) else 0)
         worker_debug = {}
         debug_time = time.time()
 
@@ -1465,7 +1467,11 @@ class DataParallelRouterManager:
                     resource_shadow_settings=(self._resource_shadow.settings
                         if getattr(self, '_resource_shadow', None) is not None else None),
                     routing=dict(w1=config.w1, w2=config.w2, w3=config.w3,
-                                 load_metric=config.load_metric, profiled_rank_beta=config.profiled_rank_beta),
+                                 load_metric=config.load_metric, profiled_rank_beta=config.profiled_rank_beta,
+                                 routing_capacity=config.routing_capacity,
+                                 capacity=(config.rwpt_capacity
+                                           if config.load_metric in ('rwpt', 'rwpt_active')
+                                           else float(config.batch_max_tokens))),
                     workers=workers)
 
     def _write_stats_file(self, stats_file: str = "/tmp/slora_routing_stats.json") -> None:

@@ -628,6 +628,8 @@ def main():
                         help="模型隐藏层维度，仅保留用于模型元数据和向后兼容")
     parser.add_argument("--decode-cost-alpha", type=float, default=None,
                         help="Decode 序列负载折算系数 (默认: None, 由 Worker 运行时 profiling 自动测量)")
+    parser.add_argument("--routing-capacity", type=float, default=None,
+                        help="RWPT pressure capacity; defaults to batch_max_tokens for compatibility")
     parser.add_argument("--load-metric", type=str, default="rwpt",
                         choices=["queue_length", "token_count", "token_count_active", "rwpt", "rwpt_active"],
                         help="负载度量类型: queue_length (仅队列长度), "
