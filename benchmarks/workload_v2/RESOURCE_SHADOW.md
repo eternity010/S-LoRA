@@ -1,6 +1,6 @@
 # Resource-Pressure Shadow Diagnostic
 
-Date: 2026-11-18. This is a default-off observation path, not a deployed router.
+Date: 2026-11-18. Without an explicit A/B arm this is a default-off observation path.
 Original RWPT-Active routing selects and dispatches every real request. A CPU
 comparison, captured before selection/reservation, records what a resource-budget
 rule would choose from the same states. It never sends another request, changes
@@ -199,6 +199,79 @@ higher-risk cohort had 142/239 such rejections (59.4%) and median admission dela
 905.9 ms. For the 19 proposed switches, 12 actual baseline selections failed
 the first memory-budget check, and 13 switches would trade a reported adapter
 cache hit for a miss. These are descriptive observations under original routing.
-No proposed switch was executed. Testing whether lower admission delay offsets
-lost cache locality requires a matched live A/B; this run is not a performance
-result and does not measure the counterfactual.
+No proposed switch was executed. This run is not a performance result, does not
+measure the counterfactual, and is not the A arm of the experiment below.
+
+## Live A/B (Opt-In)
+
+- `--policy baseline` keeps every original choice. `--policy resource` changes a
+  choice only if all live candidates have known risk, the original winner is
+  `higher`, and an eligible candidate is `lower`. Among lower-risk candidates,
+  use the original score and tie breaking.
+- Neither arm overrides hot-adapter routing, unhealthy/queue-limit fallbacks,
+  unknown states or all-tight budgets. An eviction-dependent alternative alone
+  is not enough. No new weight, beta, capacity or cache setting is introduced.
+- Both arms record the same snapshots and admission events. `policy_decision`
+  records the original choice, guarded proposal and expected dispatch separately
+  from the observed `actual_worker`. An analysis checks the policy, Worker
+  admission events and actual router cache counts. Evaluation errors retain the
+  original dispatch and leave an evidence gap, making the trial invalid.
+- Use the same two idle physical GPUs and frozen input for both arms. Each
+  invocation starts and cleans up its own server with a verified cold cache.
+  Run the commands sequentially; preserve the two output paths. Repeat in
+  reverse order before drawing a conclusion.
+
+```bash
+conda activate slora
+cd /home/hzheng/S-LoRA
+
+for policy in baseline resource; do
+  env -u CUDA_VISIBLE_DEVICES \
+    TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+    python -m benchmarks.workload_v2.resource_shadow \
+      --run --gpu-ids 1,2 --cpu-adapter-cache --policy "$policy" \
+      --trace traces/w02_seed2027_production_reference_8rps.jsonl || break
+done
+```
+
+Use `--dry-run` instead of `--run` to preflight either arm without starting a
+server. To compare completed arms, pass the printed run directories, always
+baseline first regardless of execution order:
+
+```bash
+python -m benchmarks.workload_v2.resource_shadow --compare "$baseline_dir" "$resource_dir"
+```
+
+The offline comparison checks the frozen plan excluding the arm flag, recorded
+source and packages, physical GPU identities, instrumentation and completed
+evidence. It reports whole-run P90 TTFT as the primary metric, plus throughput,
+cache hit rate, P90 admission delay and first memory-budget rejection rate.
+Deltas are resource minus baseline; rates are fractions. Switch cohorts explain
+the mechanism but the populations may differ across arms. These are instrumented
+diagnostics, still marked `performance_result=false`, not uninstrumented
+performance results. A single pair is exploratory.
+
+## Two Matched Pairs (2026-11-22)
+
+Both pairs replayed the same w02/8-RPS trace on physical GPUs 1 and 2. Each arm
+completed 1440/1440 requests with zero failures, cold-cache reset and owned
+cleanup. The offline comparator validated the arm manifests and resource evidence.
+
+| Pair | Baseline P90 TTFT | Resource P90 TTFT | Delta | Resource switches | Cache-hit delta |
+|---|---:|---:|---:|---:|---:|
+| A -> B | 2.347 s | 1.866 s | -20.5% | 16 | -1.53 pp |
+| B -> A | 2.324 s | 1.927 s | -17.1% | 11 | -0.28 pp |
+
+The corresponding resource-policy arms reduced P90 admission delay by 23.3%
+and 19.3%, reduced first memory-budget rejection by 3.96 and 2.64 percentage
+points, and changed throughput by +0.24% and +0.50%. Across the two pairs, the
+mean P90 TTFT was 2.335 s for baseline and 1.897 s for resource policy, a
+descriptive -18.8% difference; mean cache hit rate fell from 48.54% to 47.64%.
+
+The resource policy applied 16 and 11 guarded switches. Across the pairs, most
+switches traded a cache hit for a cache miss (13 in A -> B and 9 in B -> A).
+The consistent direction suggests that avoiding resource-risk admission delays
+can outweigh a small locality loss on this trace, but these are two exploratory
+instrumented pairs, not confidence intervals or an uninstrumented performance
+claim. The next check should be another matched pair or a higher-load point
+before freezing the policy or claiming a general improvement.
