@@ -1439,6 +1439,9 @@ class DataParallelRouterManager:
                 cache_state_valid=state.cache_state_valid, cached_adapter_count=len(state.cached_adapters),
                 queue_length=state.queue_length, waiting=state.waiting_request_count,
                 prefilling=state.prefilling_request_count, active=state.current_batch_size,
+                pending_prefill_tokens=state.pending_prefill_tokens,
+                prefilling_rwpt_tokens=state.prefilling_rwpt_tokens,
+                active_rwpt_tokens=state.active_rwpt_tokens,
                 pending_dispatch_count=len(pending), uncertain_dispatch_count=sum(p.uncertain for p in pending.values()),
                 issued_dispatch_seq=self._dispatch_tracker.issued[worker_id] if aware else None,
                 ack_dispatch_seq=state.ack_dispatch_seq if aware else None,
@@ -1540,6 +1543,10 @@ class DataParallelRouterManager:
             with open(temp_file, 'w') as f:
                 json.dump(stats_data, f)
             os.rename(temp_file, stats_file)
+            capacity_samples = os.environ.get('SLORA_CAPACITY_SAMPLES')
+            if capacity_samples and stats_data.get('performance_snapshot') is not None:
+                with open(capacity_samples, 'a') as handle:
+                    handle.write(json.dumps(stats_data, sort_keys=True) + '\n')
         except Exception as e:
             print(f"[DataParallelRouterManager] Warning: Failed to write stats file: {e}")
 

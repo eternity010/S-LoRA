@@ -388,7 +388,8 @@ class ExperimentRunner:
     
     def run_single_experiment(self, config: ExperimentConfig, 
                              start_server: bool = True,
-                             stop_server: bool = True) -> ExperimentResult:
+                             stop_server: bool = True,
+                             reset_cache: bool = True) -> ExperimentResult:
         """
         Run single experiment with optional server management.
         
@@ -414,10 +415,13 @@ class ExperimentRunner:
         else:
             print("  1-2. Reusing existing server (no restart needed)")
             
-            # 重置 adapter cache，确保实验公平性
-            print("  1.5. Resetting adapter cache for fair comparison...")
-            if not self._reset_adapter_cache():
-                raise RuntimeError("Adapter cache reset did not complete")
+            if reset_cache:
+                # 重置 adapter cache，确保实验公平性
+                print("  1.5. Resetting adapter cache for fair comparison...")
+                if not self._reset_adapter_cache():
+                    raise RuntimeError("Adapter cache reset did not complete")
+            else:
+                print("  1.5. Reusing warmed adapter cache...")
         
         # 动态更新路由配置 (w1/w2/w3/load_metric)，无需重启服务器
         if config.routing_strategy == 'adapter-aware':
