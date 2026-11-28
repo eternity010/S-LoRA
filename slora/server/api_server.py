@@ -41,6 +41,7 @@ from .detokenization.manager import start_detokenization_process
 from .router.manager import start_router_process
 from .router.worker_state import RoutingConfig
 
+from slora.utils.model_utils import get_model_config, resolve_request_limits
 from slora.utils.net_utils import alloc_can_use_network_port
 from slora.common.configs.config import setting
 from .api_models import (
@@ -566,10 +567,10 @@ def main():
                         help="the max size for forward requests in the same time")
     parser.add_argument("--tp", type=int, default=1,
                         help="model tp parral size, the default is 1")
-    parser.add_argument("--max_req_input_len", type=int, default=2048,
-                        help="the max value for req input tokens num")
-    parser.add_argument("--max_req_total_len", type=int, default=2048 + 1024,
-                        help="the max value for req_input_len + req_output_len")
+    parser.add_argument("--max_req_input_len", type=int, default=None,
+                        help="maximum request input tokens; defaults to the total limit minus one")
+    parser.add_argument("--max_req_total_len", type=int, default=None,
+                        help="maximum request input and output tokens; defaults to the model context and token pool limit")
     parser.add_argument("--nccl_port", type=int, default=28765,
                         help="the nccl_port to build a distributed environment for PyTorch")
     parser.add_argument("--mode", type=str, default=[], nargs='+',
@@ -672,7 +673,11 @@ def main():
 
     args = parser.parse_args()
 
-    assert args.max_req_input_len < args.max_req_total_len
+    model_config = {}
+    if args.max_req_total_len is None or args.max_req_input_len is None:
+        model_config = get_model_config(args.model_dir, dummy=args.dummy)
+    args.max_req_input_len, args.max_req_total_len = resolve_request_limits(
+        model_config, args.max_total_token_num, args.max_req_input_len, args.max_req_total_len)
     setting["max_req_total_len"] = args.max_req_total_len
     setting["nccl_port"] = args.nccl_port
 

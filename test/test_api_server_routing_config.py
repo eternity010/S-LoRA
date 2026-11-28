@@ -3,6 +3,7 @@ import json
 import pytest
 
 from slora.server.api_server import update_routing_config
+from slora.utils.model_utils import resolve_request_limits
 
 
 class StubRequest:
@@ -11,6 +12,17 @@ class StubRequest:
 
     async def json(self):
         return self.payload
+
+
+@pytest.mark.parametrize('model_config,pool,expected', [
+    ({'max_position_embeddings': 4096}, 15000, (4095, 4096)),
+    ({'max_sequence_length': 2048, 'max_position_embeddings': 4096}, 15000, (2047, 2048)),
+    ({'max_position_embeddings': 4096}, 3000, (2998, 2999)),
+    ({}, 15000, (2048, 3072)),
+])
+def test_request_admission_defaults(model_config, pool, expected):
+    assert resolve_request_limits(model_config, pool) == expected
+    assert resolve_request_limits(model_config, pool, 1024, 2048) == (1024, 2048)
 
 
 @pytest.mark.asyncio

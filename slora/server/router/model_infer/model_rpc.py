@@ -49,6 +49,8 @@ class ModelRpcServer(rpyc.Service):
         self.mode = mode
         self.input_params = input_params
         self.prefetch_stream = prefetch_stream
+        # Spawned workers do not inherit the API process's batch buffer size.
+        setting['max_req_total_len'] = getattr(input_params, 'max_req_total_len', setting['max_req_total_len'])
 
         self.cache = {}
 

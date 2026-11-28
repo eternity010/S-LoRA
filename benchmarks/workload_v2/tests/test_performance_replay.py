@@ -9,7 +9,7 @@ from aiohttp import web
 import pytest
 
 from benchmarks.workload_v2 import performance_replay as perf
-from benchmarks.workload_v2.common import render_prompt
+from benchmarks.workload_v2.common import render_prompt, sha256, write_json, write_jsonl
 # The performance preflight deliberately reuses the completed functional preflight.
 from benchmarks.workload_v2.tests.test_functional_replay import assets, Tokenizer
 
@@ -23,6 +23,26 @@ def test_prepare_is_repeatable_and_does_not_claim_a_run(assets):
     assert plan['stage'] == perf.STAGE and not plan['performance_result']
     assert 'full_trace_replayed' not in plan
     assert plan['requests'][98]['adapter_dir'].endswith('rank128-32')
+
+
+def test_prepare_uses_model_context_for_long_requests(assets):
+    dataset, manifest, rows = assets
+    model_config = dataset.parent / 'model' / 'config.json'
+    write_json(model_config, {'max_position_embeddings': 4096})
+    manifest['tokenizer']['file_sha256']['config.json'] = sha256(model_config)
+    manifest['max_total_tokens'] = 4096
+    rows[0].update(input_len=4000, output_len=96)
+    write_jsonl(dataset / 'trace.jsonl', rows)
+    manifest['file_sha256']['trace.jsonl'] = sha256(dataset / 'trace.jsonl')
+    manifest_path = dataset / 'dataset_manifest.json'
+    write_json(manifest_path, manifest)
+    write_json(dataset / 'audit_report.json', dict(status='passed', errors=[], warnings=[], source_verified=True,
+               manifest_sha256=sha256(manifest_path)))
+    _, plan, _ = perf.prepare_plan(dataset, 'trace.jsonl', tokenizer=Tokenizer())
+    assert plan['identity']['request_limits'] == {'input': 4095, 'total': 4096}
+    assert plan['requests'][0]['input_len'] == 4000
+    with pytest.raises(ValueError, match='Invalid request length/rank'):
+        perf.prepare_plan(dataset, 'trace.jsonl', num_token=4000, tokenizer=Tokenizer())
 
 
 @pytest.mark.parametrize('options', [dict(beta=float('nan')), dict(w2=float('inf')), dict(w1=-1),

@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import numpy as np
 
+from slora.utils.model_utils import get_model_config, resolve_request_limits
 from . import functional_replay
 from .common import render_prompt, sha256
 from ..routing_experiment.inference_smoke import validate_decoded_text, validate_tokens
@@ -63,11 +64,14 @@ def prepare_plan(dataset, trace_name, gpu_ids='0,1', *, routing_strategy='adapte
     sources = ['benchmarks/workload_v2/performance_replay.py',
                'benchmarks/workload_v2/functional_replay.py', 'benchmarks/workload_v2/common.py',
                'benchmarks/routing_experiment/config.py', 'benchmarks/routing_experiment/inference_smoke.py',
-               'benchmarks/rank_profile/check_adapter.py']
+               'benchmarks/rank_profile/check_adapter.py', 'slora/utils/model_utils.py']
     startup = dict(cpu_adapter_cache=cpu_adapter_cache)
+    model_config = get_model_config(plan['base_model'])
+    input_limit, total_limit = resolve_request_limits(model_config, config.num_token)
     identity = dict(manifest_sha256=plan['manifest_sha256'], trace_sha256=plan['trace_sha256'],
                     catalog_sha256=plan['catalog_sha256'], config=asdict(config), protocol=PROTOCOL,
                     tokenizer=manifest['tokenizer'], adapter_checks=manifest['adapter_checks'],
+                    request_limits=dict(input=input_limit, total=min(total_limit, manifest['max_total_tokens'])),
                     request_plan_sha256=json_digest(plan['requests']), startup=startup,
                     client_source_sha256={name: sha256(root / name) for name in sources})
     plan.update(protocol=PROTOCOL, stage=STAGE, performance_result=False, planned_full_trace=True,
@@ -98,6 +102,7 @@ def validate_plan(plan):
     require(finite(trace['target_rps']) and trace['target_rps'] > 0
             and math.isclose(len(rows) / duration, trace['target_rps'], rel_tol=1e-12),
             'Offered rate differs from trace count/duration')
+    limits = plan.get('identity', {}).get('request_limits', {'input': 2048, 'total': 2048})
     seen, previous = set(), -1.0
     for row in rows:
         require(type(row['trace_req_id']) is int and row['trace_req_id'] >= 0
@@ -107,7 +112,8 @@ def validate_plan(plan):
                 and row['req_time'] >= 0, 'Invalid or reordered arrival')
         previous = row['req_time']
         require(all(type(row[key]) is int and row[key] > 0 for key in ('input_len', 'output_len', 'rank'))
-                and row['input_len'] + row['output_len'] <= 2048, 'Invalid request length/rank')
+                and row['input_len'] <= limits['input']
+                and row['input_len'] + row['output_len'] <= limits['total'], 'Invalid request length/rank')
         require(type(row['adapter_id']) is int and row['adapter_id'] >= 0
                 and isinstance(row['adapter_dir'], str) and row['adapter_dir'], 'Invalid adapter identity')
 
