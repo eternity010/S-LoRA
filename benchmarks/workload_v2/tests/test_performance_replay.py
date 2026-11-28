@@ -23,6 +23,7 @@ def test_prepare_is_repeatable_and_does_not_claim_a_run(assets):
     assert plan['stage'] == perf.STAGE and not plan['performance_result']
     assert 'full_trace_replayed' not in plan
     assert plan['requests'][98]['adapter_dir'].endswith('rank128-32')
+    assert plan['startup']['batch_max_tokens'] == 8192
 
 
 def test_prepare_uses_model_context_for_long_requests(assets):
@@ -64,7 +65,7 @@ def test_method_options_change_identity_not_the_requests(assets, options):
 
 def test_cpu_cache_switch_is_default_off_and_sealed_in_identity(assets):
     _, plan, _ = perf.prepare_plan(assets[0], 'trace.jsonl', tokenizer=Tokenizer())
-    assert plan['startup'] == {'cpu_adapter_cache':False}
+    assert plan['startup'] == {'cpu_adapter_cache': False, 'batch_max_tokens': 8192}
     plan['startup']['cpu_adapter_cache'] = True
     with pytest.raises(ValueError, match='identity changed'):
         perf.validate_plan(plan)

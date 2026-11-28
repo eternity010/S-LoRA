@@ -23,6 +23,7 @@ from ..routing_experiment.inference_smoke import validate_decoded_text, validate
 
 PROTOCOL = 'workload-v2-performance-client-v1'
 STAGE = 'client-core-only'
+PREFILL_BATCH_BUDGET = 8192
 
 
 def require(condition, message):
@@ -65,9 +66,10 @@ def prepare_plan(dataset, trace_name, gpu_ids='0,1', *, routing_strategy='adapte
                'benchmarks/workload_v2/functional_replay.py', 'benchmarks/workload_v2/common.py',
                'benchmarks/routing_experiment/config.py', 'benchmarks/routing_experiment/inference_smoke.py',
                'benchmarks/rank_profile/check_adapter.py', 'slora/utils/model_utils.py']
-    startup = dict(cpu_adapter_cache=cpu_adapter_cache)
     model_config = get_model_config(plan['base_model'])
     input_limit, total_limit = resolve_request_limits(model_config, config.num_token)
+    batch_budget = max(total_limit, min(PREFILL_BATCH_BUDGET, config.num_token - 1))
+    startup = dict(cpu_adapter_cache=cpu_adapter_cache, batch_max_tokens=batch_budget)
     identity = dict(manifest_sha256=plan['manifest_sha256'], trace_sha256=plan['trace_sha256'],
                     catalog_sha256=plan['catalog_sha256'], config=asdict(config), protocol=PROTOCOL,
                     tokenizer=manifest['tokenizer'], adapter_checks=manifest['adapter_checks'],

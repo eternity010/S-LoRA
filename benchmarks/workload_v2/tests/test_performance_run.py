@@ -7,8 +7,10 @@ import errno
 import json
 import os
 from pathlib import Path
+import runpy
 import signal
 import socket
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -54,6 +56,8 @@ def stats_for(config, plan, run_id, count=0):
                     registered_adapter_count=len(aliases), num_token=config.num_token,
                     max_lora_ratio=config.max_lora_ratio, replication_enabled=False,
                     cpu_adapter_cache_requested=cache_requested,
+                    serving_limits=dict(max_req_total_len=2048,
+                        batch_max_tokens=plan.get('startup', {}).get('batch_max_tokens', 3072)),
                     routing=dict(w1=config.routing_w1, w2=config.routing_w2, w3=config.routing_w3,
                                  load_metric=config.load_metric, profiled_rank_beta=config.profiled_rank_beta),
                     workers={str(i): copy.deepcopy(worker) for i in range(config.num_workers)}))
@@ -63,6 +67,36 @@ def test_receipt_allows_rolled_back_sequence_gaps(prepared):
     config, plan, _ = prepared
     stats = stats_for(config, plan, 'run')
     managed.check_snapshot(stats, config, plan, 'run', stats['timestamp'] - .1, expected_count=0, empty_cache=True)
+
+
+def test_receipt_rejects_a_different_prefill_budget(prepared):
+    config, plan, _ = prepared
+    stats = stats_for(config, plan, 'run')
+    stats['performance_snapshot']['serving_limits']['batch_max_tokens'] = 4096
+    with pytest.raises(ValueError, match='prefill batch budget differs'):
+        managed.check_snapshot(stats, config, plan, 'run', stats['timestamp'] - .1, expected_count=0)
+
+
+@pytest.mark.parametrize('run_id', ['managed-run', None])
+def test_launcher_applies_the_managed_prefill_budget(monkeypatch, run_id):
+    launcher = managed.ROOT / 'benchmarks' / 'launch_server.py'
+    monkeypatch.setattr(sys, 'argv', [str(launcher), '--model-setting', 'Real', '--parallel-mode', 'data'])
+    monkeypatch.syspath_prepend(str(launcher.parent))
+    monkeypatch.setenv('SLORA_REPLAY_BATCH_MAX_TOKENS', '8192')
+    if run_id is None:
+        monkeypatch.delenv('SLORA_PERFORMANCE_RUN_ID', raising=False)
+    else:
+        monkeypatch.setenv('SLORA_PERFORMANCE_RUN_ID', run_id)
+    start = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(managed.subprocess, 'run', start)
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_path(str(launcher), run_name='__main__')
+    assert exit_info.value.code == 0
+    args = start.call_args.args[0]
+    if run_id is None:
+        assert '--batch_max_tokens' not in args
+    else:
+        assert args[args.index('--batch_max_tokens') + 1] == '8192'
 
 
 @pytest.mark.parametrize('damage', ['model', 'adapters', 'beta', 'worker_beta', 'weights', 'memory',
@@ -142,6 +176,7 @@ class FakeRunner:
 
     def _start_server(self, config):
         assert os.environ['SLORA_REAL_MODEL'] == self.plan['base_model']
+        assert os.environ['SLORA_REPLAY_BATCH_MAX_TOKENS'] == str(self.plan['startup']['batch_max_tokens'])
         assert os.environ['DEBUG'] == '0' and 'SLORA_VALIDATION_DIR' not in os.environ
         assert self.kwargs['debug'] is False and self.kwargs['validation_log'] is False
         assert os.environ['SLORA_CPU_ADAPTER_CACHE'] == (
@@ -365,7 +400,7 @@ def test_opt_in_reaches_server_and_saves_actual_startup_receipts(lifecycle, tmp_
     assert summary['adapter_startup']['0']['hits'] > 0
     assert summary['cpu_cache_fallback_workers'] == []
     manifest = json.loads((tmp_path/'cached/manifest.json').read_text())
-    assert manifest['startup'] == {'cpu_adapter_cache':True}
+    assert manifest['startup'] == {'cpu_adapter_cache': True, 'batch_max_tokens': 8192}
 
 
 def test_cache_fallback_is_visible_in_completed_result(lifecycle, tmp_path, monkeypatch):

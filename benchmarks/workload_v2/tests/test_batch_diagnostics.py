@@ -98,13 +98,14 @@ def batch_plan(assets):
     return diag.prepare(assets[0], 'trace.jsonl', tokenizer=Tokenizer())
 
 
-def write_headers(directory, config, options, run_id):
+def write_headers(directory, config, options, run_id, batch_max_tokens=3072):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     for wid, gpu in enumerate(map(int, config.gpu_ids.split(','))):
         header = dict(event='header', sequence=0, protocol=PROTOCOL, worker_id=wid, gpu_id=gpu,
             pid=20000+wid, run_id=run_id, settings=options,
-            backend=dict(world_size=1, num_token=config.num_token, max_req_total_len=2048, batch_max_tokens=3072))
+            backend=dict(world_size=1, num_token=config.num_token, max_req_total_len=2048,
+                         batch_max_tokens=batch_max_tokens))
         (directory / f'worker_{wid}.jsonl').write_text(json.dumps(header)+'\n')
 
 
@@ -225,7 +226,8 @@ def enable_managed_diagnostics(lifecycle, monkeypatch, *, missing_row=False):
     def start(selected):
         original_start(selected)
         runtime = json.loads(os.environ[ENVIRONMENT])
-        write_headers(runtime['directory'], config, options, runtime['run_id'])
+        write_headers(runtime['directory'], config, options, runtime['run_id'],
+                      batch_max_tokens=plan['startup']['batch_max_tokens'])
     runner._start_server = start
     runner._get_slora_pids = lambda: {'12345','20000','20001'}
     original_replay = managed.replay_requests

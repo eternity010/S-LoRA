@@ -115,6 +115,9 @@ if __name__ == "__main__":
         cmd += f" --model {base_model}"
         cmd += f" --tokenizer_mode auto"
         cmd += f" --host {args.host} --port {args.port}"
+        replay_batch_budget = os.environ.pop('SLORA_REPLAY_BATCH_MAX_TOKENS', None)
+        if replay_batch_budget is not None and os.environ.get('SLORA_PERFORMANCE_RUN_ID'):
+            cmd += f" --batch_max_tokens {int(replay_batch_budget)}"
 
         num_iter = args.num_adapter // len(adapter_dirs) + 1
         for i in range(num_iter):

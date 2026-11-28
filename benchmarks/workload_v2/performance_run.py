@@ -121,6 +121,10 @@ def check_snapshot(stats, config, plan, run_id, barrier_wall, *, expected_count,
     cache_requested = plan.get('startup', {}).get('cpu_adapter_cache', False)
     require(snapshot.get('cpu_adapter_cache_requested', False) is cache_requested,
             'Server CPU adapter cache option differs')
+    batch_budget = plan.get('startup', {}).get('batch_max_tokens')
+    if batch_budget is not None:
+        require(snapshot.get('serving_limits', {}).get('batch_max_tokens') == batch_budget,
+                'Server prefill batch budget differs')
     require(stats.get('routing_strategy') == config.routing_strategy
             and stats.get('num_workers') == config.num_workers
             and stats.get('gpu_ids') == [int(gpu) for gpu in config.gpu_ids.split(',')], 'Server topology differs')
@@ -428,9 +432,11 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
     atomic_write(output / 'summary.json', summary)
     runner, observer, records, receipts, measured = None, None, [], {}, None
     old_handlers = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
+    batch_budget = plan.get('startup', {}).get('batch_max_tokens')
     environment = dict(SLORA_REAL_MODEL=plan['base_model'],
         SLORA_REAL_ADAPTER_DIRS=':'.join(plan['adapter_sources'][rank] for rank in RANKS),
         SLORA_PERFORMANCE_RUN_ID=run_id, TOKENIZERS_PARALLELISM='false', DEBUG='0',
+        SLORA_REPLAY_BATCH_MAX_TOKENS=str(batch_budget) if batch_budget is not None else None,
         SLORA_CPU_ADAPTER_CACHE='1' if plan.get('startup', {}).get('cpu_adapter_cache', False) else '0',
         PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ.get('PATH', ''),
         PYTHONPATH=str(ROOT) + (os.pathsep + os.environ['PYTHONPATH'] if os.environ.get('PYTHONPATH') else ''),
