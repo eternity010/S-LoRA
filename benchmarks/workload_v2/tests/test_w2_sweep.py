@@ -12,7 +12,7 @@ from benchmarks.workload_v2 import performance_replay as perf
 from benchmarks.workload_v2 import performance_run as managed
 from benchmarks.workload_v2.tests.test_functional_replay import assets
 from benchmarks.workload_v2.tests.test_performance_run import (
-    FakeObserver, execute, lifecycle, prepared,
+    FakeObserver, disconnect, execute, lifecycle, prepared,
 )
 
 
@@ -128,6 +128,36 @@ def test_all_trials_share_one_server_but_not_counters_or_evidence(lifecycle, tmp
         assert len((folder/'request_records.jsonl').read_text().splitlines()) == 100
         assert read(folder/'gpu_observations.json')
     assert summary['observed_requests'] == 300
+
+
+def test_degraded_trial_drains_and_allows_the_next_weight(lifecycle, tmp_path, monkeypatch):
+    runner = configure_reuse(lifecycle)
+    replay = managed.replay_requests
+    get = runner._local_http.get
+
+    async def interrupted_request(*args, **kwargs):
+        result = await replay(*args, **kwargs)
+        if runner.config.routing_w2 == .1:
+            disconnect(result['records'][0])
+        return result
+
+    def get_stats(*args, **kwargs):
+        response = get(*args, **kwargs)
+        stats = response.json()
+        if runner.config.routing_w2 == .1 and runner.done:
+            stats['total_requests'] = 99
+            stats['cache_hits'] = 99
+            stats['worker_request_counts']['0'] = 99
+        return response
+
+    monkeypatch.setattr(managed, 'replay_requests', interrupted_request)
+    monkeypatch.setattr(runner._local_http, 'get', get_stats)
+    summary, code = execute(lifecycle, tmp_path / 'degraded', w2_values=[.1, .4])
+    assert code == 0 and summary['status'] == 'degraded' and not summary['performance_result']
+    assert [trial['status'] for trial in summary['trials']] == ['degraded', 'completed']
+    assert [trial['metrics']['cache_hits'] for trial in summary['trials']] == [99, 100]
+    runner._start_server.assert_called_once()
+    runner._stop_server.assert_called_once()
 
 
 @pytest.mark.parametrize('failure', ['update', 'cache', 'counters', 'epoch', 'drain', 'cleanup', 'interrupt'])

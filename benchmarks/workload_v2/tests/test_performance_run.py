@@ -316,6 +316,61 @@ def test_bad_client_output_is_persisted_but_not_valid(lifecycle, tmp_path, monke
     assert len((tmp_path / 'bad-output/request_records.jsonl').read_text().splitlines()) == 100
 
 
+def disconnect(record, error='ServerDisconnectedError: Server disconnected'):
+    record.update(success=False, error=error, http_status=None, first_token_s=None, ttft_s=None, tokens=[])
+
+
+@pytest.mark.parametrize('routed', [99, 100])
+def test_disconnect_saves_drained_cache_receipt(lifecycle, tmp_path, monkeypatch, routed):
+    runner = lifecycle[-1]
+    original = managed.replay_requests
+
+    async def interrupted_request(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        disconnect(result['records'][0], 'ClientOSError: Can not write request body' if routed == 99
+                   else 'ServerDisconnectedError: Server disconnected')
+        return result
+
+    def get(*args, **kwargs):
+        stats = stats_for(runner.config, runner.plan, os.environ['SLORA_PERFORMANCE_RUN_ID'],
+                         routed if runner.done else 0)
+        if runner.done:
+            stats.update(cache_hits=60, cache_misses=routed - 61, cache_unknowns=1)
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: stats)
+
+    monkeypatch.setattr(managed, 'replay_requests', interrupted_request)
+    monkeypatch.setattr(runner._local_http, 'get', get)
+    output = tmp_path / 'degraded'
+    summary, code = execute(lifecycle, output)
+    assert code == 0 and summary['status'] == 'degraded' and runner.stopped
+    assert summary['client']['completed_requests'] == 99 and summary['client']['failed_requests'] == 1
+    assert summary['client']['errors'] and not summary['performance_result']
+    assert summary['metrics']['cache_hit_rate'] == pytest.approx(60 / (routed - 1))
+    assert json.loads((output / 'server_receipts.json').read_text())['after']['total_requests'] == routed
+    assert json.loads((output / 'summary.json').read_text())['status'] == 'degraded'
+
+
+@pytest.mark.parametrize('failure', ['too_many', 'received_headers', 'invalid_timing'])
+def test_disconnect_budget_does_not_relax_protocol_checks(lifecycle, tmp_path, monkeypatch, failure):
+    original = managed.replay_requests
+
+    async def interrupted_requests(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        first, second = result['records'][:2]
+        disconnect(first)
+        if failure == 'too_many':
+            disconnect(second)
+        elif failure == 'received_headers':
+            first['http_status'] = 200
+        else:
+            first['finished_s'] = first['sent_s'] - 1
+        return result
+
+    monkeypatch.setattr(managed, 'replay_requests', interrupted_requests)
+    summary, code = execute(lifecycle, tmp_path / failure)
+    assert code == 1 and summary['status'] == 'failed' and not summary['performance_result']
+
+
 def test_port_failure_happens_before_startup(lifecycle, tmp_path):
     lifecycle[-1]._start_server = Mock(side_effect=AssertionError('must not start'))
     summary, code = execute(lifecycle, tmp_path / 'port', port_checker=Mock(side_effect=OSError('occupied port')))

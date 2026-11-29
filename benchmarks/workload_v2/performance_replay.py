@@ -247,7 +247,7 @@ async def replay_requests(host, plan, *, timeout_s=600, records=None):
                 replay_start_utc=wall_start, protocol=PROTOCOL, stage=STAGE, performance_result=False)
 
 
-def summarize(plan, records, elapsed_s, tokenizer):
+def summarize(plan, records, elapsed_s, tokenizer, *, max_transport_failures=0):
     """Validate after drain and calculate diagnostic metrics, not formal-run eligibility."""
     validate_plan(plan)
     expected = {row['trace_req_id']: row for row in plan['requests']}
@@ -255,7 +255,7 @@ def summarize(plan, records, elapsed_s, tokenizer):
             'Expected a list of request record objects')
     trace_ids = Counter(row.get('trace_req_id') for row in records if type(row.get('trace_req_id')) is int)
     request_ids = Counter(row.get('request_id') for row in records if isinstance(row.get('request_id'), str))
-    errors, accepted, send_delays = [], [], []
+    errors, transport_errors, accepted, send_delays = [], [], [], []
     if (len(records) != len(expected) or trace_ids != Counter(expected.keys())
             or sum(request_ids.values()) != len(records) or any(count != 1 for count in request_ids.values())):
         errors.append('Missing, duplicate or unknown client request records')
@@ -280,7 +280,19 @@ def summarize(plan, records, elapsed_s, tokenizer):
                     and math.isclose(record['send_delay_s'], record['sent_s'] - record['scheduled_s'],
                                      rel_tol=1e-9, abs_tol=1e-9), 'Scheduling delta mismatch')
             send_delays.append(record['send_delay_s'])
-            require(record['success'] is True and record['error'] is None, record.get('error') or 'Request failed')
+            error = record.get('error')
+            if (record['success'] is False and isinstance(error, str)
+                    and error.startswith(('ServerDisconnectedError:', 'ClientOSError:'))
+                    and record['http_status'] is None and record['tokens'] == []
+                    and record['first_token_s'] is None and record['ttft_s'] is None):
+                require(valid_elapsed and finite(record['finished_s'])
+                        and record['sent_s'] <= record['finished_s'] <= elapsed_s + 1e-9
+                        and finite(record['latency_s']) and record['latency_s'] >= 0
+                        and math.isclose(record['latency_s'], record['finished_s'] - record['sent_s'],
+                                         rel_tol=1e-9, abs_tol=1e-9), 'Invalid failed request timing')
+                transport_errors.append(f'{record["request_id"]}: {error}')
+                continue
+            require(record['success'] is True and record['error'] is None, error or 'Request failed')
             require(type(record['http_status']) is int and 200 <= record['http_status'] < 300, 'HTTP request failed')
             validate_tokens(record['tokens'], expected[rid]['output_len'], require_nonempty_text=False)
             validate_decoded_text(record['tokens'], tokenizer)
@@ -306,7 +318,12 @@ def summarize(plan, records, elapsed_s, tokenizer):
         metrics['avg_' + label + '_s'] = float(np.mean(values)) if values else None
         for percentile in (50, 90, 95, 99):
             metrics[f'p{percentile}_{label}_s'] = float(np.percentile(values, percentile, method='linear')) if values else None
-    return dict(status='failed' if errors else 'passed', errors=errors, stage=STAGE, performance_result=False,
+    status = 'passed'
+    if errors or len(transport_errors) > max_transport_failures or not accepted:
+        status = 'failed'
+    elif transport_errors:
+        status = 'degraded'
+    return dict(status=status, errors=errors + transport_errors, stage=STAGE, performance_result=False,
                 total_requests=len(expected), completed_requests=len(accepted),
                 failed_requests=len(expected) - len(accepted), observed_records=len(records),
                 schedule_delay_samples=len(send_delays),

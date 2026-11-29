@@ -100,7 +100,7 @@ def expected_adapters(config, plan):
 
 
 def check_snapshot(stats, config, plan, run_id, barrier_wall, *, expected_count,
-                   empty_cache=False, epoch=None, router_pid=None, max_age=5):
+                   min_expected_count=None, empty_cache=False, epoch=None, router_pid=None, max_age=5):
     snapshot = stats.get('performance_snapshot', {})
     if snapshot.get('run_id') != run_id:
         if epoch is not None:
@@ -161,7 +161,7 @@ def check_snapshot(stats, config, plan, run_id, barrier_wall, *, expected_count,
     require(type(routed) is int and routed >= 0, 'Invalid routed request count')
     require(routed <= expected_count, 'Unexpected extra requests reached the managed server')
     require(stats.get('failed_requests') == 0, 'Router reported failed dispatches')
-    if routed < expected_count:
+    if routed < (expected_count if min_expected_count is None else min_expected_count):
         raise SnapshotPending('Routing counts have not reached the replay count')
     counts = stats.get('worker_request_counts', {})
     require(set(counts) == {str(i) for i in range(config.num_workers)}
@@ -347,6 +347,7 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
     variants = prepare_w2_sweep(config, plan, w2_values) if w2_values is not None else [(config, plan)]
     sweeping = w2_values is not None
     config, plan = variants[0]
+    max_transport_failures = 0 if diagnostic else min(3, len(plan['requests']) // 100)
     for name, value in dict(startup_timeout=startup_timeout, request_timeout=request_timeout,
                             drain_timeout=drain_timeout, gpu_poll_interval=gpu_poll_interval).items():
         require(finite(value) and value > 0, name + ' must be finite and positive')
@@ -386,6 +387,7 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
     manifest = dict(run_id=run_id, created_at=utc_now(), python=sys.executable, packages=packages,
                     git=git_identity(),
                     plan=plan, protocol='managed-performance-v1', cache_protocol='fresh-server-cold-adapter-cache',
+                    max_transport_failures=max_transport_failures,
                     startup=plan.get('startup', {}),
                     measured_logs=dict(debug=False, validation=False, routing_decisions=False),
                     source_sha256={name: sha256(ROOT / name) for name in sorted(sources)},
@@ -527,7 +529,7 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
             if previous is not None:
                 # Verify the old counters and old weights before resetting either one.
                 wait_snapshot(runner, previous['config'], previous['plan'], run_id, time.time(),
-                    timeout=drain_timeout, expected_count=len(previous['plan']['requests']),
+                    timeout=drain_timeout, expected_count=previous['receipts']['after']['total_requests'],
                     epoch=session_identity['routing_epoch'], router_pid=session_identity['router_pid'])
             if config.routing_strategy == 'adapter-aware':
                 require(runner._update_routing_config(w1=config.routing_w1, w2=config.routing_w2,
@@ -562,12 +564,17 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
             checkpoint('replaying')
             measured = asyncio.run(execute_replay())
             trial['measured'] = measured
-            client_summary = summarize(plan, measured['records'], measured['elapsed_s'], tokenizer)
+            client_summary = summarize(plan, measured['records'], measured['elapsed_s'], tokenizer,
+                                       max_transport_failures=max_transport_failures)
             current_summary['client'] = client_summary
-            require(client_summary['status'] == 'passed', 'Client completeness/protocol/timing checks failed')
+            degraded = client_summary['status'] == 'degraded'
+            require(client_summary['status'] == 'passed' or degraded,
+                    'Client completeness/protocol/timing checks failed')
             checkpoint('draining')
+            minimum = {'min_expected_count': client_summary['completed_requests']} if degraded else {}
             receipts['after'] = wait_snapshot(runner, config, plan, run_id, time.time(), timeout=drain_timeout,
-                expected_count=len(plan['requests']), epoch=identity['routing_epoch'], router_pid=identity['router_pid'])
+                expected_count=len(plan['requests']), epoch=identity['routing_epoch'], router_pid=identity['router_pid'],
+                **minimum)
             observer.sample()
             trial['gpu_end'] = len(observer.samples)
             require(all(sha256(ROOT / name) == digest for name, digest in manifest['source_sha256'].items()),
@@ -581,10 +588,11 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                 require(type(after.get(name)) is int and after[name] >= 0, 'Missing/invalid cache observation counts')
                 metrics[name] = after[name]
             require(sum(metrics[name] for name in ('cache_hits', 'cache_misses', 'cache_unknowns'))
-                    == len(plan['requests']), 'Cache observations do not cover this trial')
+                    == after['total_requests'], 'Cache observations do not cover routed requests')
             observed = after['cache_hits'] + after['cache_misses']
             metrics['cache_hit_rate'] = after['cache_hits'] / observed if observed else None
-            current_summary.update(status='completed', validation_status='passed', metrics=metrics,
+            current_summary.update(status='degraded' if degraded else 'completed',
+                validation_status='degraded' if degraded else 'passed', metrics=metrics,
                 worker_request_counts=after['worker_request_counts'], measured_finished_at=utc_now(),
                 metric_definitions=dict(client_summary['metric_definitions'],
                     cache_hit_rate='hits/(hits+misses), unknown observations excluded; null if denominator is zero'))
@@ -600,7 +608,10 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                 atomic_write(current_output / 'server_receipts.json', receipts)
                 atomic_write(current_output / 'summary.json', current_summary)
             previous = trial
-        summary.update(status='completed', validation_status='passed')
+        if any(trial['summary']['status'] == 'degraded' for trial in trials):
+            summary.update(status='degraded', validation_status='degraded')
+        else:
+            summary.update(status='completed', validation_status='passed')
     except (RunInterrupted, KeyboardInterrupt, asyncio.CancelledError) as error:
         signal_number = signal_number or getattr(error, 'signum', signal.SIGINT)
         fail('interrupted', 'incomplete', str(error) or 'Interrupted')
@@ -761,5 +772,7 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                 pass
     print('Run: ' + run_id + '\nResults: ' + str(output), flush=True)
     print(json.dumps(summary, indent=2, allow_nan=False), flush=True)
-    exit_code = 0 if (summary['performance_result'] or summary.get('diagnostic_result')) else (128 + signal_number if signal_number else 1)
+    completed = (summary['performance_result'] or summary.get('diagnostic_result')
+                 or (summary['status'] == 'degraded' and summary['cleanup_confirmed']))
+    exit_code = 0 if completed else (128 + signal_number if signal_number else 1)
     return summary, exit_code
