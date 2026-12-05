@@ -181,6 +181,7 @@ class ExperimentRunner:
             + ('_smoke' if config.workload_type == 'inference-smoke' else '')
             + ('_multi_smoke' if config.workload_type == 'inference-multi-smoke' else '')
             + ('_shared_gpu' if config.allow_shared_gpu else '')
+            + ('_beta_comparison' if config.workload_type == 'beta-comparison' else '')
         )
     
     @staticmethod
@@ -325,7 +326,8 @@ class ExperimentRunner:
                 
                 try:
                     # Check if we need to restart server
-                    needs_restart = self._needs_server_restart(config)
+                    needs_restart = (config.workload_type == 'beta-comparison'
+                                     or self._needs_server_restart(config))
                     self._log(f"needs_restart={needs_restart}")
                     
                     # If server config changed, stop old server first
@@ -405,6 +407,8 @@ class ExperimentRunner:
             Exception: If experiment fails
         """
         config.validate()
+        if config.workload_type == 'beta-comparison' and not start_server:
+            raise ValueError('beta-comparison requires a fresh server for each configuration')
         
         if start_server:
             print("  1. Starting server...")
@@ -470,6 +474,14 @@ class ExperimentRunner:
         # Store gpu_ids for reference
         self.gpu_ids = config.gpu_ids
         self._validation_enabled = self.validation_log or config.workload_type in ('validation', 'cache-validation', 'inference-smoke', 'inference-multi-smoke')
+        self._beta_comparison_plan = None
+        if config.workload_type == 'beta-comparison':
+            if self.validation_log:
+                raise ValueError('beta-comparison performance replay requires --validation-log to be disabled')
+            from .beta_comparison import build_beta_plan
+            base_model, adapters = self._benchmark_assets(config)
+            self._beta_comparison_plan = build_beta_plan(
+                config, base_model, adapters, self._resolve_trace_file(config.trace_file))
         if config.workload_type in ('validation', 'cache-validation', 'inference-smoke', 'inference-multi-smoke'):
             from .gpu_validation import build_validation_phases
             base_model, adapters = self._benchmark_assets(config)
@@ -550,7 +562,7 @@ class ExperimentRunner:
         env.pop("SLORA_CACHE_VALIDATION", None)
         self._current_diagnostics_dir = None
         self._current_routing_debug_file = None
-        if self.debug or self._validation_enabled:
+        if self.debug or self._validation_enabled or config.workload_type == 'beta-comparison':
             server_run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             diagnostics_dir = (
                 target_dir / "diagnostics" / f"server_{server_run_id}"
@@ -805,6 +817,9 @@ class ExperimentRunner:
         base_model, adapter_dirs = self._benchmark_assets(config)
         
         # Generate requests
+        if config.workload_type == 'beta-comparison':
+            from .beta_comparison import run_beta_comparison
+            return run_beta_comparison(self, config)
         if config.workload_type in ('inference-smoke', 'inference-multi-smoke'):
             from .inference_smoke import run_inference_smoke
             return run_inference_smoke(self, config, base_model, adapter_dirs)

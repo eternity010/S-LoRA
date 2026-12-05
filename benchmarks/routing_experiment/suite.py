@@ -8,11 +8,23 @@ from itertools import product
 from .config import ExperimentConfig
 
 
+def _llama2_beta_suite(order, label):
+    return dict(routing_strategy=['adapter-aware'], alpha=[0.1], num_adapters=[100],
+                req_rate=[6.0], duration=[180], workload_type=['beta-comparison'],
+                trace_file=['real_workload/outputs/azure_llm_http_top100_6rps_180s_modelctx2048_v1.jsonl'],
+                workload_name=[f'llama2-l40-beta-6rps-{label}'], gpu_ids=['0,1'], num_workers=[2],
+                num_token=[15000], routing_w1=[1.0], routing_w2=[0.4], routing_w3=[0.0],
+                load_metric=['rwpt_active'], profiled_rank_beta=order)
+
+
 class ExperimentSuite:
     """Experiment suite definition and configuration generator"""
     
     # Predefined experiment suites
     SUITES: Dict[str, Dict[str, List[Any]]] = {
+        'dp-llama2-beta-pilot-6rps': _llama2_beta_suite([0.00845], 'pilot'),
+        'dp-llama2-beta-ab-6rps': _llama2_beta_suite([0.00845, 0.00954], 'ab'),
+        'dp-llama2-beta-ba-6rps': _llama2_beta_suite([0.00954, 0.00845], 'ba'),
         "dp-llama2-multiworker-smoke": {
             "routing_strategy": ["adapter-aware"],
             "alpha": [0.1],

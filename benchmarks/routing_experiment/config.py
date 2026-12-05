@@ -65,11 +65,11 @@ class ExperimentConfig:
         if not 0.1 <= self.alpha <= 1.0:
             raise ValueError(f"Alpha must be in [0.1, 1.0], got {self.alpha}")
 
-        if self.workload_type not in ("synthetic", "trace", "validation", "cache-validation",
+        if self.workload_type not in ("synthetic", "trace", "beta-comparison", "validation", "cache-validation",
                                       "inference-smoke", "inference-multi-smoke"):
             raise ValueError(f"Invalid workload_type: {self.workload_type}")
 
-        if self.workload_type == 'trace' and not self.trace_file:
+        if self.workload_type in ('trace', 'beta-comparison') and not self.trace_file:
             raise ValueError("trace_file must be set when workload_type is 'trace'")
         
         if not 10 <= self.num_adapters <= 200:
@@ -87,6 +87,11 @@ class ExperimentConfig:
             raise ValueError(f"num_workers must be positive, got {self.num_workers}")
         if type(self.allow_shared_gpu) is not bool:
             raise ValueError('allow_shared_gpu must be a boolean')
+        if self.workload_type == 'beta-comparison' and (
+                self.allow_shared_gpu or self.num_workers != 2
+                or self.routing_strategy != 'adapter-aware' or self.load_metric != 'rwpt_active'
+                or self.enable_replication or (self.routing_w1, self.routing_w2, self.routing_w3) != (1.0, 0.4, 0.0)):
+            raise ValueError('beta-comparison requires two exclusive GPUs, rwpt_active, w1/w2/w3=1/0.4/0 and no replication')
         if self.workload_type == 'cache-validation' and (
                 self.num_workers != 1 or self.routing_strategy != 'adapter-aware'
                 or self.enable_replication):

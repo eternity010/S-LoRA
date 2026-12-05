@@ -386,6 +386,9 @@ def main():
         start_ts = run_experiments(args)
         configs = ExperimentRunner.resolve_suite_configs(
             args.suite, args.gpu_ids, args.num_workers, allow_shared_gpu=args.allow_shared_gpu)
+        if all(config.workload_type == 'beta-comparison' for config in configs):
+            print('Beta comparison finished; per-server summaries saved. Legacy strategy-only charts skipped.')
+            return
         if all(config.workload_type in ('validation', 'cache-validation', 'inference-smoke', 'inference-multi-smoke')
                for config in configs):
             print('GPU correctness validation finished; excluded from performance analysis.')
