@@ -3,6 +3,7 @@ import json
 import pytest
 
 from benchmarks.workload_v2.capacity_calibration import build_profile, fit_capacity, fit_last_stable
+from benchmarks.workload_v2.capacity_sweep import make_phase_trace
 
 
 def points():
@@ -54,3 +55,33 @@ def test_last_stable_uses_predeclared_ttft_band():
 def test_fit_rejects_insufficient_or_duplicate_points(bad):
     with pytest.raises(ValueError):
         fit_capacity(bad)
+
+
+def test_make_phase_trace_preserves_target_rate_and_duration(tmp_path):
+    source = tmp_path / 'source.jsonl'
+    # 180s trace at 8 RPS (1440 requests)
+    source.write_text(''.join(
+        json.dumps({'req_id': i, 'req_time': i / 8.0, 'input_len': 512, 'output_len': 32}) + '\n'
+        for i in range(1440)
+    ))
+    out = tmp_path / 'phase.jsonl'
+    rows = make_phase_trace(source, out, rate=5.5, duration_s=45)
+    assert len(rows) == 248
+    assert rows[0]['req_time'] == pytest.approx(0.0)
+    # Last request should land near duration_s * (N - 1) / N, NOT compressed to ~7.7s
+    assert rows[-1]['req_time'] == pytest.approx(45.0 * 247 / 248, rel=1e-6)
+    inter_arrivals = [b['req_time'] - a['req_time'] for a, b in zip(rows, rows[1:])]
+    assert sum(inter_arrivals) / len(inter_arrivals) == pytest.approx(45.0 / 248, rel=1e-6)
+
+
+def test_make_phase_trace_rejects_oversized_or_nonpositive_request(tmp_path):
+    source = tmp_path / 'small.jsonl'
+    source.write_text(''.join(
+        json.dumps({'req_id': i, 'req_time': float(i)}) + '\n' for i in range(10)
+    ))
+    with pytest.raises(ValueError):
+        make_phase_trace(source, tmp_path / 'o1.jsonl', rate=2.0, duration_s=10)
+    with pytest.raises(ValueError):
+        make_phase_trace(source, tmp_path / 'o2.jsonl', rate=0, duration_s=10)
+    with pytest.raises(ValueError):
+        make_phase_trace(source, tmp_path / 'o3.jsonl', rate=1.0, duration_s=0)

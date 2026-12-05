@@ -13,9 +13,11 @@ from .common import read_jsonl, sha256
 from .performance_replay import finite, json_digest, prepare_plan, require, validate_plan
 
 
-def prepare(dataset, trace, gpu_ids='0,1', *, cpu_adapter_cache=False, tokenizer=None, policy=None):
-    config, plan, tokenizer = prepare_plan(dataset, trace, gpu_ids, beta=.00954, w2=.4,
-        num_token=15000, cpu_adapter_cache=cpu_adapter_cache, tokenizer=tokenizer)
+def prepare(dataset, trace, gpu_ids='0,1', *, cpu_adapter_cache=False, tokenizer=None, policy=None,
+            num_token=15000, w2=.4, routing_capacity=None):
+    config, plan, tokenizer = prepare_plan(dataset, trace, gpu_ids, beta=.00954, w2=w2,
+        num_token=num_token, routing_capacity=routing_capacity,
+        cpu_adapter_cache=cpu_adapter_cache, tokenizer=tokenizer)
     settings = dict(protocol=PROTOCOL, budget_model='all-known-outstanding-v1',
         max_requests=64, max_report_age_s=.5, beta=config.profiled_rank_beta,
         w1=config.routing_w1, w2=config.routing_w2)
@@ -32,7 +34,7 @@ def prepare(dataset, trace, gpu_ids='0,1', *, cpu_adapter_cache=False, tokenizer
     return config, plan, tokenizer
 
 
-def read_headers(directory, config, settings, run_id, router_pid, owned_pids=None):
+def read_headers(directory, config, settings, run_id, router_pid, owned_pids=None, serving_limits=None):
     directory = Path(directory)
     with (directory/'resource_shadow.jsonl').open() as f:
         router = json.loads(next(f))
@@ -51,8 +53,11 @@ def read_headers(directory, config, settings, run_id, router_pid, owned_pids=Non
         limits = header.get('limits', {})
         require(set(limits) == {'max_total_tokens', 'batch_max_tokens', 'running_max_req_size'}
                 and all(type(n) is int and n > 0 for n in limits.values())
-                and limits['max_total_tokens'] == config.num_token
-                and limits['batch_max_tokens'] == 3072, 'Resource Worker limits differ from the supported service')
+                and limits['max_total_tokens'] == config.num_token,
+                'Resource Worker limits differ from the supported service')
+        if serving_limits is not None:
+            require(limits['batch_max_tokens'] == serving_limits.get('batch_max_tokens'),
+                    'Resource Worker batch limits differ from actual service receipt')
         require(header == dict(event='header', protocol=PROTOCOL, run_id=run_id, pid=pid,
             worker_id=wid, gpu_id=gpu, settings=settings, sequence=0, limits=limits), 'Wrong resource Worker identity')
         workers[str(wid)] = header
@@ -307,6 +312,9 @@ def main(argv=None):
     parser.add_argument('--dataset', type=Path, default=functional_replay.DEFAULT_DATASET)
     parser.add_argument('--trace', default='traces/w02_seed2027_production_reference_8rps.jsonl')
     parser.add_argument('--gpu-ids', default='0,1')
+    parser.add_argument('--num-token', type=int, default=15000)
+    parser.add_argument('--w2', type=float, default=.4)
+    parser.add_argument('--routing-capacity', type=float, default=None)
     parser.add_argument('--cpu-adapter-cache', action='store_true')
     parser.add_argument('--policy', choices=POLICIES, help='Execute one instrumented A/B arm; omit for legacy shadow only')
     parser.add_argument('--output-root', type=Path, default=Path('/home/hzheng/rankflow-results/diagnostics'))
@@ -320,7 +328,8 @@ def main(argv=None):
         print(json.dumps(compare_runs(*args.compare), indent=2, allow_nan=False))
         return 0
     config, plan, tokenizer = prepare(args.dataset, args.trace, args.gpu_ids,
-        cpu_adapter_cache=args.cpu_adapter_cache, policy=args.policy)
+        cpu_adapter_cache=args.cpu_adapter_cache, policy=args.policy,
+        num_token=args.num_token, w2=args.w2, routing_capacity=args.routing_capacity)
     if args.run:
         from .performance_run import run
         return run(config, plan, tokenizer, output_root=args.output_root)[1]

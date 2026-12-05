@@ -15,14 +15,31 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def make_phase_trace(source_trace, output, *, rate, duration_s):
+    if rate <= 0:
+        raise ValueError(f'rate must be positive, got {rate}')
+    if duration_s <= 0:
+        raise ValueError(f'duration_s must be positive, got {duration_s}')
     source = read_jsonl(source_trace)
-    source_duration = max(float(row['req_time']) for row in source) or 1.0
     count = max(1, int(round(rate * duration_s)))
+    if count > len(source):
+        raise ValueError(
+            f'Requested {count} requests (rate={rate}, duration_s={duration_s}) '
+            f'exceeds source trace length {len(source)}'
+        )
     rows = source[:count]
+    start_time = float(rows[0]['req_time'])
+    end_time = float(rows[-1]['req_time'])
+    slice_span = end_time - start_time
+    target_span = float(duration_s) * (count - 1) / count if count > 1 else 0.0
     phase = []
     for index, row in enumerate(rows):
-        phase.append(dict(row, req_id=index,
-            req_time=float(row['req_time']) / source_duration * duration_s))
+        if count == 1:
+            req_time = 0.0
+        elif slice_span > 0:
+            req_time = (float(row['req_time']) - start_time) / slice_span * target_span
+        else:
+            req_time = float(index) * float(duration_s) / count
+        phase.append(dict(row, req_id=index, req_time=req_time))
     write_jsonl(output, phase)
     return phase
 
@@ -50,7 +67,7 @@ def phase_pressure(sample_file):
 
 
 def run_sweep(dataset, trace_name, output, gpu_ids, rates, *, warmup_s=15, measure_s=45,
-              beta=.00954, w1=1., w2=.4, cpu_adapter_cache=True):
+              beta=.00954, w1=1., w2=.4, num_token=15000, cpu_adapter_cache=True):
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     phases_dir = output / 'phases'
@@ -60,7 +77,7 @@ def run_sweep(dataset, trace_name, output, gpu_ids, rates, *, warmup_s=15, measu
     old_environment = {key: os.environ.get(key) for key in
                        ('SLORA_CAPACITY_SAMPLES', 'SLORA_PERFORMANCE_RUN_ID',
                         'SLORA_REAL_MODEL', 'SLORA_REAL_ADAPTER_DIRS',
-                        'SLORA_CPU_ADAPTER_CACHE')}
+                        'SLORA_REPLAY_BATCH_MAX_TOKENS', 'SLORA_CPU_ADAPTER_CACHE')}
     os.environ['SLORA_CAPACITY_SAMPLES'] = str(sample_file)
     os.environ['SLORA_PERFORMANCE_RUN_ID'] = 'capacity-sweep-' + output.name
     os.environ['SLORA_CPU_ADAPTER_CACHE'] = '1' if cpu_adapter_cache else '0'
@@ -70,7 +87,10 @@ def run_sweep(dataset, trace_name, output, gpu_ids, rates, *, warmup_s=15, measu
         check['adapter_dir'] for check in manifest['adapter_checks'])
     config, plan, tokenizer = prepare_plan(dataset, trace_name, gpu_ids,
         routing_strategy='round-robin', load_metric='rwpt_active', beta=beta,
-        w1=w1, w2=w2, num_token=15000, cpu_adapter_cache=cpu_adapter_cache)
+        w1=w1, w2=w2, num_token=num_token, cpu_adapter_cache=cpu_adapter_cache)
+    batch_budget = plan.get('startup', {}).get('batch_max_tokens')
+    if batch_budget is not None:
+        os.environ['SLORA_REPLAY_BATCH_MAX_TOKENS'] = str(batch_budget)
     source_trace = Path(dataset).resolve() / trace_name
     # The managed runner owns startup/cleanup; phase traces are short copies of
     # the frozen source trace and do not change the source dataset.
@@ -113,7 +133,9 @@ def run_sweep(dataset, trace_name, output, gpu_ids, rates, *, warmup_s=15, measu
     (output / 'phase_points.json').write_text(json.dumps(
         [phase['point'] for phase in phases], indent=2, sort_keys=True) + '\n')
     (output / 'phase_results.json').write_text(json.dumps(phases, indent=2, sort_keys=True) + '\n')
-    print(json.dumps(dict(status='completed', output=str(output), phases=phases), indent=2))
+    print(json.dumps(dict(status='completed', output=str(output),
+                          num_token=num_token, batch_max_tokens=batch_budget,
+                          phases=phases), indent=2))
 
 
 def main(argv=None):
@@ -128,10 +150,11 @@ def main(argv=None):
     parser.add_argument('--beta', type=float, default=.00954)
     parser.add_argument('--w1', type=float, default=1.)
     parser.add_argument('--w2', type=float, default=.4)
+    parser.add_argument('--num-token', type=int, default=15000)
     args = parser.parse_args(argv)
     run_sweep(args.dataset, args.trace, args.output, args.gpu_ids, args.rates,
               warmup_s=args.warmup_seconds, measure_s=args.measure_seconds,
-              beta=args.beta, w1=args.w1, w2=args.w2)
+              beta=args.beta, w1=args.w1, w2=args.w2, num_token=args.num_token)
 
 
 if __name__ == '__main__':

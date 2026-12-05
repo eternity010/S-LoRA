@@ -379,9 +379,10 @@ def write_evidence(directory,config,plan,records, *, missing=False):
     header=dict(event='header',protocol=core.PROTOCOL,run_id=run_id,pid=12345,settings=opts,sequence=0)
     decisions=[header]
     worker_rows={}
+    batch_budget = plan.get('startup', {}).get('batch_max_tokens', 3072)
     for wid,gpu in enumerate(map(int,config.gpu_ids.split(','))):
         worker_rows[wid]=[dict(header,worker_id=wid,gpu_id=gpu,pid=20000+wid,
-            limits=dict(max_total_tokens=config.num_token,batch_max_tokens=3072,running_max_req_size=1000))]
+            limits=dict(max_total_tokens=config.num_token,batch_max_tokens=batch_budget,running_max_req_size=1000))]
     for seq,r in enumerate(records,1):
         request_meta=metadata(r['request_id'],r['rank'],r['input_len'],adapter_dir=r['adapter_dir'],
                               max_output_len=r['output_len'])
@@ -451,7 +452,7 @@ def test_offline_invalid_evidence_fails(evidence,damage):
     with pytest.raises(ValueError): bench.analyze(*evidence)
 
 
-@pytest.mark.parametrize('field,value',[('reserved_cells',0),('candidate_count',0),('batch_tokens_before',3072),
+@pytest.mark.parametrize('field,value',[('reserved_cells',0),('candidate_count',0),('batch_tokens_before',8192),
     ('concurrency_allowed',False),('batch_tokens_allowed',False),('memory_allowed',1)])
 def test_actual_budget_event_is_revalidated_not_trusted(evidence,field,value):
     path=evidence[0]/'admissions/worker_0.jsonl'
@@ -634,3 +635,24 @@ def test_compare_rejects_unmatched_or_invalid_arms(ab_dirs, damage):
     path.write_text(json.dumps(data))
     with pytest.raises(ValueError):
         bench.compare_runs(*ab_dirs)
+
+
+def test_read_headers_validates_serving_batch_budget(evidence):
+    directory, config, plan, _, _, _ = evidence
+    budget = plan['startup']['batch_max_tokens']
+    headers = bench.read_headers(directory, config, plan['resource_shadow'], 'run', 12345,
+                                 {'20000', '20001'}, serving_limits={'batch_max_tokens': budget})
+    assert headers['workers']['0']['limits']['batch_max_tokens'] == budget
+    with pytest.raises(ValueError, match='batch limits differ'):
+        bench.read_headers(directory, config, plan['resource_shadow'], 'run', 12345,
+                           {'20000', '20001'}, serving_limits={'batch_max_tokens': budget + 1})
+
+
+def test_prepare_forwards_num_token_w2_and_routing_capacity(assets):
+    config, plan, _ = bench.prepare(assets[0], 'trace.jsonl', tokenizer=Tokenizer(),
+                                    policy='resource', num_token=20000, w2=1.0, routing_capacity=16000.0)
+    assert config.num_token == 20000
+    assert config.routing_w2 == 1.0
+    assert config.routing_capacity == 16000.0
+    assert plan['resource_shadow']['w2'] == 1.0
+    assert plan['resource_shadow']['policy'] == 'resource'

@@ -560,7 +560,8 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
             if resource_shadow is not None:
                 from .resource_shadow import read_headers
                 receipts['resource_headers'] = read_headers(output, config, resource_shadow, run_id,
-                    before['performance_snapshot']['router_pid'], runner._get_slora_pids())
+                    before['performance_snapshot']['router_pid'], runner._get_slora_pids(),
+                    before['performance_snapshot'].get('serving_limits'))
             checkpoint('replaying')
             measured = asyncio.run(execute_replay())
             trial['measured'] = measured
