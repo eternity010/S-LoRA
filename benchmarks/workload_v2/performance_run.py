@@ -154,6 +154,11 @@ def check_snapshot(stats, config, plan, run_id, barrier_wall, *, expected_count,
     if config.routing_strategy == 'adapter-aware':
         require(all(routing.get(key) == getattr(config, 'routing_' + key) for key in ('w1', 'w2', 'w3')),
                 'Applied routing weights differ')
+    if 'resource_routing_mode' in routing:
+        require(routing['resource_routing_mode'] == config.resource_routing_mode,
+                'Server resource routing mode differs')
+    else:
+        require(config.resource_routing_mode == 'off', 'Server omitted configured resource routing mode')
     timestamp = stats.get('timestamp')
     if (not finite(timestamp) or timestamp < barrier_wall or not 0 <= time.time() - timestamp <= max_age):
         raise SnapshotPending('Stats receipt is not fresh enough')
@@ -331,6 +336,8 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                 and batch_forecast['beta'] == config.profiled_rank_beta,
                 'Batch forecast requires matching batch diagnostics without shadow/sweeps')
     diagnostic = shadow is not None or batch_diagnostics is not None or resource_shadow is not None
+    if config.resource_routing_mode != 'off':
+        require(not diagnostic, 'Production resource_routing_mode cannot be combined with diagnostic shadow probes')
     if batch_diagnostics is not None:
         from slora.server.router.prefill_diagnostics import PROTOCOL as BATCH_PROTOCOL
         require(shadow is None and w2_values is None, 'Batch diagnostics cannot be combined with shadow/w2 sweeps')
@@ -372,6 +379,7 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
     sources.add('slora/server/router/prefill_diagnostics.py')
     sources.add('slora/server/router/batch_forecast.py')
     sources.add('slora/server/router/resource_shadow.py')
+    sources.add('slora/server/router/resource_routing.py')
     if batch_diagnostics is not None:
         sources.add('benchmarks/workload_v2/batch_diagnostics.py')
     if batch_forecast is not None:
@@ -597,6 +605,11 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                 worker_request_counts=after['worker_request_counts'], measured_finished_at=utc_now(),
                 metric_definitions=dict(client_summary['metric_definitions'],
                     cache_hit_rate='hits/(hits+misses), unknown observations excluded; null if denominator is zero'))
+            if config.resource_routing_mode != 'off':
+                rr_stats = after['performance_snapshot'].get('resource_routing')
+                require(type(rr_stats) is dict and rr_stats.get('mode') == config.resource_routing_mode,
+                        'Missing/invalid server resource_routing receipt')
+                current_summary['resource_routing'] = rr_stats
             if plan.get('startup', {}).get('cpu_adapter_cache', False):
                 current_summary['adapter_startup'] = {key:value['adapter_startup']
                     for key,value in after['performance_snapshot']['workers'].items()}

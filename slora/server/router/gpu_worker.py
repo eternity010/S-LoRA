@@ -121,6 +121,11 @@ class GPUWorker:
             import json
             self._resource_shadow_options = json.loads(os.environ['SLORA_RESOURCE_SHADOW'])
             validate_settings(self._resource_shadow_options['settings'])
+        from .resource_routing import validate_mode
+        self._resource_routing_mode = getattr(self.args, 'resource_routing_mode', 'off') or 'off'
+        validate_mode(self._resource_routing_mode)
+        if self._resource_routing_mode != 'off' and self._resource_shadow_options is not None:
+            raise ValueError('resource_routing_mode cannot be combined with SLORA_RESOURCE_SHADOW')
         
         # 模型 hidden_dim（从 model config 自动检测，回退到 args 或默认 4096）
         self._hidden_dim: int = getattr(self.args, 'hidden_dim', None) or 4096
@@ -373,6 +378,9 @@ class GPUWorker:
         if options is not None:
             from .resource_shadow import worker_snapshot
             result['resource_snapshot'] = worker_snapshot(self, options)
+        elif getattr(self, '_resource_routing_mode', 'off') != 'off':
+            from .resource_routing import worker_resource_snapshot
+            result['resource_snapshot'] = worker_resource_snapshot(self)
         return result
 
     def _compute_top_k_rwpt_adapters(self, k: int = 5) -> List[Tuple[str, float]]:
@@ -578,9 +586,12 @@ class GPUWorker:
 
     async def _evict_adapters(self, **kwargs):
         async with self._get_adapter_memory_lock():
-            return await self._change_adapter_memory(
+            result = await self._change_adapter_memory(
                 self.model_rpc.trigger_threshold_eviction, **kwargs
             )
+        if getattr(self, '_resource_routing_mode', 'off') != 'off' and self.state_reporter:
+            await self.state_reporter.report_now()
+        return result
 
     async def _prepare_new_batch(self):
         """Serialize admission, loading and RPC registration against cache changes."""
@@ -1500,6 +1511,8 @@ class GPUWorker:
                     if preparation_error is not None:
                         raise preparation_error
                     self._batch_forecast_prefill_phase = 'ready'
+                    if getattr(self, '_resource_routing_mode', 'off') != 'off' and self.state_reporter:
+                        await self.state_reporter.report_now()
                     await self._cooperative_checkpoint()
 
                     # 执行 prefill，获取第一个 token

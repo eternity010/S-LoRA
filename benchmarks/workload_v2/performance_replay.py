@@ -41,13 +41,18 @@ def json_digest(value):
 
 def prepare_plan(dataset, trace_name, gpu_ids='0,1', *, routing_strategy='adapter-aware',
                  load_metric='rwpt_active', beta=0.00954, w1=1.0, w2=0.4, w3=0.0,
-                 num_token=15000, routing_capacity=None, cpu_adapter_cache=False, tokenizer=None):
+                 num_token=15000, routing_capacity=None, resource_routing_mode='off',
+                 cpu_adapter_cache=False, tokenizer=None):
     require(type(cpu_adapter_cache) is bool, 'cpu_adapter_cache must be boolean')
     for name, value in dict(beta=beta, w1=w1, w2=w2, w3=w3).items():
         require(finite(value) and value >= 0, f'{name} must be finite and nonnegative')
     require(type(num_token) is int and num_token > 0, 'num_token must be a positive integer')
     require(routing_capacity is None or (finite(routing_capacity) and routing_capacity > 0),
             'routing_capacity must be positive when supplied')
+    require(resource_routing_mode in ('off', 'guard', 'tiered'),
+            f'Invalid resource_routing_mode: {resource_routing_mode}')
+    require(resource_routing_mode == 'off' or routing_strategy == 'adapter-aware',
+            'resource_routing_mode requires routing_strategy="adapter-aware"')
     config, functional, tokenizer = functional_replay.build_plan(
         dataset, trace_name, gpu_ids, allow_shared_gpu=False, tokenizer=tokenizer)
     manifest_path = Path(dataset) / 'dataset_manifest.json'
@@ -56,6 +61,7 @@ def prepare_plan(dataset, trace_name, gpu_ids='0,1', *, routing_strategy='adapte
     config = replace(config, routing_strategy=routing_strategy, load_metric=load_metric,
                      profiled_rank_beta=beta, routing_w1=w1, routing_w2=w2, routing_w3=w3,
                      num_token=num_token, routing_capacity=routing_capacity,
+                     resource_routing_mode=resource_routing_mode,
                      alpha=manifest.get('within_rank_alpha', 1.0),
                      workload_name='workload-v2-performance-prepared')
     config.validate()
@@ -358,6 +364,8 @@ def main(argv=None):
     parser.add_argument('--num-token', type=int, default=15000)
     parser.add_argument('--routing-capacity', type=float, default=None,
                         help='Calibrated RWPT pressure capacity; legacy default uses batch_max_tokens')
+    parser.add_argument('--resource-routing-mode', choices=('off', 'guard', 'tiered'), default='off',
+                        help='Production unified-pool admission-risk routing mode (default: off)')
     parser.add_argument('--cpu-adapter-cache', action='store_true',
                         help='Experimental CPU weight preparation reuse; default off, falls back on cache errors')
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -377,6 +385,7 @@ def main(argv=None):
         routing_strategy=args.routing_strategy, load_metric=args.load_metric, beta=args.beta,
         w1=args.w1, w2=args.w2_values[0] if args.w2_values else args.w2,
         w3=args.w3, num_token=args.num_token, routing_capacity=args.routing_capacity,
+        resource_routing_mode=args.resource_routing_mode,
         cpu_adapter_cache=args.cpu_adapter_cache)
     trials = prepare_w2_sweep(config, plan, args.w2_values) if args.w2_values else None
     if args.run:

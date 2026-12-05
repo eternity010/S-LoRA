@@ -65,6 +65,9 @@ if __name__ == "__main__":
                         help="Decode 序列负载折算系数 (默认: None, 由 Worker 运行时 profiling 自动测量)")
     parser.add_argument("--routing-capacity", type=float, default=None,
                         help="RWPT pressure capacity; defaults to batch_max_tokens for compatibility")
+    parser.add_argument("--resource-routing-mode", type=str, default="off",
+                        choices=["off", "guard", "tiered"],
+                        help="Unified memory-pool admission-risk routing mode: 'off' (default), 'guard', or 'tiered'")
     
     # 热门 Adapter 主动复制相关参数
     parser.add_argument("--enable-replication", action="store_true",
@@ -178,6 +181,8 @@ if __name__ == "__main__":
             cmd += f" --decode-cost-alpha {args.decode_cost_alpha}"
         if args.routing_capacity is not None:
             cmd += f" --routing-capacity {args.routing_capacity}"
+        if args.resource_routing_mode != "off":
+            cmd += f" --resource-routing-mode {args.resource_routing_mode}"
 
         # 添加热门 Adapter 主动复制参数
         if args.enable_replication:

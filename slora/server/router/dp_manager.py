@@ -201,6 +201,17 @@ class DataParallelRouterManager:
         self._batch_forecast = BatchForecastRecorder.from_environment(self.router)
         from slora.server.router.resource_shadow import ResourceShadowRecorder
         self._resource_shadow = ResourceShadowRecorder.from_environment(self.router)
+        from slora.server.router.resource_routing import ResourceRoutingController, validate_mode
+        self._resource_routing_mode = getattr(args, 'resource_routing_mode', 'off') or 'off'
+        validate_mode(self._resource_routing_mode, self.router.config if self.routing_strategy == 'adapter-aware' else None)
+        if self._resource_routing_mode != 'off':
+            if self.routing_strategy != 'adapter-aware':
+                raise ValueError('resource_routing_mode requires routing_strategy="adapter-aware"')
+            if self._resource_shadow is not None:
+                raise ValueError('resource_routing_mode cannot be combined with SLORA_RESOURCE_SHADOW')
+            self._resource_routing = ResourceRoutingController(self._resource_routing_mode, self.router)
+        else:
+            self._resource_routing = None
         
         print(f"[DataParallelRouterManager] Configuration:")
         print(f"[DataParallelRouterManager]   Number of workers: {self.num_workers}")
@@ -225,6 +236,7 @@ class DataParallelRouterManager:
             print(f"[DataParallelRouterManager]   Max queue length: {routing_config.max_queue_length}")
             print(f"[DataParallelRouterManager]   Hot adapter threshold: {routing_config.hot_adapter_threshold} req/s")
             print(f"[DataParallelRouterManager]   Load metric: {routing_config.load_metric}")
+            print(f"[DataParallelRouterManager]   Resource routing mode: {self._resource_routing_mode}")
         if self.replica_manager:
             print(f"[DataParallelRouterManager]   Replication: ENABLED")
             print(f"[DataParallelRouterManager]   Patrol interval: {self.replica_manager.patrol_interval_sec}s")
@@ -460,7 +472,7 @@ class DataParallelRouterManager:
                 self._dispatch_tracker.pending[worker_id][sequence].batch_request = forecast.request_metadata(request,self.router)
             except Exception:
                 logger.exception('Cannot record pending forecast metadata; normal dispatch is unchanged')
-        elif getattr(self, '_resource_shadow', None) is not None:
+        elif getattr(self, '_resource_shadow', None) is not None or getattr(self, '_resource_routing', None) is not None:
             try:
                 from .batch_forecast import request_metadata
                 self._dispatch_tracker.pending[worker_id][sequence].batch_request = request_metadata(request, rank)
@@ -1110,6 +1122,7 @@ class DataParallelRouterManager:
                     resource_snapshot = capture(self.router, request, self._dispatch_tracker, resource.run_id)
                 except Exception:
                     logger.exception('Failed to capture resource shadow state; real routing is unchanged')
+            resource_ctl = getattr(self, '_resource_routing', None)
             if aware and resource_snapshot is not None and resource.live_comparison is True:
                 def refine_worker(baseline, candidates):
                     nonlocal resource_snapshot
@@ -1119,6 +1132,17 @@ class DataParallelRouterManager:
                         logger.exception('Resource policy evaluation failed; retaining original selection')
                         # Leave an evidence gap so a fallback on an internal error cannot pass as a valid trial.
                         resource_snapshot = None
+                        return baseline
+                worker_id = self.router.select_worker(adapter_dir, refine_worker=refine_worker)
+            elif aware and resource_ctl is not None:
+                def refine_worker(baseline, candidates):
+                    try:
+                        return resource_ctl.refine_worker(
+                            request, baseline, candidates, self.router, self._dispatch_tracker
+                        )
+                    except Exception:
+                        logger.exception('Production resource routing evaluation failed; retaining original selection')
+                        resource_ctl.fallback_counts['evaluation_error'] += 1
                         return baseline
                 worker_id = self.router.select_worker(adapter_dir, refine_worker=refine_worker)
             else:
@@ -1316,6 +1340,8 @@ class DataParallelRouterManager:
 
         if hasattr(self.router, 'reset_stats'):
             self.router.reset_stats()
+        if getattr(self, '_resource_routing', None) is not None:
+            self._resource_routing.reset_stats()
 
         print("[DataParallelRouterManager] Per-experiment statistics reset")
 
@@ -1466,9 +1492,12 @@ class DataParallelRouterManager:
                         if getattr(self, '_batch_forecast', None) is not None else None),
                     resource_shadow_settings=(self._resource_shadow.settings
                         if getattr(self, '_resource_shadow', None) is not None else None),
+                    resource_routing=(self._resource_routing.get_stats()
+                        if getattr(self, '_resource_routing', None) is not None else None),
                     routing=dict(w1=config.w1, w2=config.w2, w3=config.w3,
                                  load_metric=config.load_metric, profiled_rank_beta=config.profiled_rank_beta,
                                  routing_capacity=config.routing_capacity,
+                                 resource_routing_mode=getattr(self, '_resource_routing_mode', 'off'),
                                  capacity=(config.rwpt_capacity
                                            if config.load_metric in ('rwpt', 'rwpt_active')
                                            else float(config.batch_max_tokens))),
@@ -1539,7 +1568,10 @@ class DataParallelRouterManager:
                     'w2': routing_config.w2,
                     'w3': routing_config.w3,
                     'load_metric': routing_config.load_metric,
+                    'resource_routing_mode': getattr(self, '_resource_routing_mode', 'off'),
                 }
+            if getattr(self, '_resource_routing', None) is not None:
+                stats_data['resource_routing'] = self._resource_routing.get_stats()
 
             performance_run_id = os.environ.get('SLORA_PERFORMANCE_RUN_ID')
             if performance_run_id:

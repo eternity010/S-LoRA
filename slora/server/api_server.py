@@ -636,6 +636,9 @@ def main():
                         help="负载度量类型: queue_length (仅队列长度), "
                              "token_count (waiting token), token_count_active (waiting + active token), "
                              "rwpt (rank 加权 waiting token, 默认), rwpt_active (rank 加权 waiting + active token)")
+    parser.add_argument("--resource-routing-mode", type=str, default="off",
+                        choices=["off", "guard", "tiered"],
+                        help="Unified memory-pool admission-risk routing mode: 'off' (default), 'guard', or 'tiered'")
 
     # 热门 Adapter 主动复制相关参数
     parser.add_argument("--enable-replication", action="store_true",
