@@ -14,10 +14,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from benchmarks.trace import load_jsonl_trace_requests
+from benchmarks.workload_v2 import prepare_burst_recovery, prepare_paired_bursts
 from benchmarks.workload_v2.audit import audit, verify_source
 from benchmarks.workload_v2.common import (PROMPT_RECIPE, RANKS, SCENARIOS, allocate, assign_labels,
     build_catalog, read_jsonl, render_prompt, sha256, trace_statistics, write_json, write_jsonl)
 from benchmarks.workload_v2.generate import extract_windows, generate
+from benchmarks.workload_v2.prepare_rank_burst import prepare as prepare_rank_burst
 
 
 class Tokenizer:
@@ -153,6 +155,197 @@ def test_existing_dataset_is_never_overwritten(dataset, inputs):
     with pytest.raises(FileExistsError):
         generate(args, Tokenizer(), inputs[1])
     assert (args.output / 'dataset_manifest.json').read_bytes() == original
+
+
+@pytest.fixture
+def rank_burst_dataset(inputs, tmp_path):
+    args, checks = inputs
+    args.offsets, args.rates, args.seeds, args.requests = [0], [6], [2027], 30
+    origin = datetime(2024, 5, 12, tzinfo=timezone.utc)
+    with args.source_csv.open('w', newline='') as handle:
+        writer = csv.writer(handle)
+        writer.writerow(['TIMESTAMP', 'ContextTokens', 'GeneratedTokens'])
+        for i in range(12_800):
+            length = (16, 256 + i % 513, 2048 + i % 1000, 1256 + i % 513)[i % 4]
+            writer.writerow([(origin + timedelta(milliseconds=100 * i)).isoformat(), length, 1 + (i // 4) % 96])
+    generate(args, Tokenizer(), checks)
+    write_json(args.output / 'audit_report.json', audit(args.output, tokenizer=Tokenizer()))
+
+    output = tmp_path / 'rank-burst'
+    report = prepare_rank_burst(args.output, output, tokenizer=Tokenizer())
+    return args.output, output, report
+
+
+def test_rank_burst_audits_source_pairs_and_first_use_probes(rank_burst_dataset):
+    source, output, report = rank_burst_dataset
+    assert report['status'] == 'passed'
+    assert audit(output, tokenizer=Tokenizer())['manifest_sha256'] == report['manifest_sha256']
+    path = output / report['trace']
+    rows = read_jsonl(path)
+    assert len(rows) == 900 and len({row['source_csv_line'] for row in rows}) == 900
+    assert len({row['adapter_id'] for row in rows}) == 100
+    assert report['role_counts']['heavy'] == 240 and report['role_counts']['probe'] == 48
+    seen = set()
+    for row in rows:
+        if row['role'] == 'probe':
+            assert row['adapter_id'] not in seen
+            assert row['rank'] in (16, 64) and row['input_len'] <= 768
+        if row['role'] == 'heavy':
+            assert row['rank'] == 128 and 2048 <= row['input_len'] <= 3500
+        seen.add(row['adapter_id'])
+    with pytest.raises(FileExistsError):
+        prepare_rank_burst(source, output, tokenizer=Tokenizer())
+
+    rows[0]['output_len'] += 1
+    write_jsonl(path, rows)
+    manifest_path = output / 'dataset_manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    manifest['file_sha256'][report['trace']] = sha256(path)
+    write_json(manifest_path, manifest)
+    assert audit(output, tokenizer=Tokenizer())['status'] == 'failed'
+
+
+def test_rank_burst_pair_merge_preserves_requests_and_extends_peak(rank_burst_dataset, tmp_path):
+    _, source, source_report = rank_burst_dataset
+    output = tmp_path / 'rank-burst-8s'
+    original_path = source / source_report['trace']
+    original = read_jsonl(original_path)
+    report = prepare_rank_burst(source, output, merge_burst_pairs=True, tokenizer=Tokenizer())
+    path = output / report['trace']
+    rows = read_jsonl(path)
+    manifest_path = output / 'dataset_manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest['source_trace_sha256'] == sha256(original_path)
+    assert manifest['traces'][0]['duration_s'] == 150
+    assert manifest['traces'][0]['target_rps'] == 6
+    assert report['first_use_probes'] == 48
+    assert rows[:36] == original[:36]
+    assert len(rows) == len(original) == 900
+    assert [row['req_time'] for row in rows] == sorted(row['req_time'] for row in rows)
+    assert Counter(int(row['req_time']) for row in rows) == dict(enumerate([6] * 6 + ([4] * 16 + [10] * 8) * 6))
+    assert Counter(row['burst_id'] for row in rows[36:]) == {i: 144 for i in range(6)}
+
+    by_id = {row['req_id']: row for row in original}
+    seen = set()
+    for row in rows:
+        before = by_id.pop(row['req_id'])
+        assert row == dict(before, req_time=row['req_time'], burst_id=row['burst_id'])
+        if row['burst_id'] is not None:
+            assert row['burst_id'] == before['burst_id'] // 2
+        if row['role'] == 'probe':
+            assert row['adapter_id'] not in seen
+        seen.add(row['adapter_id'])
+    assert not by_id
+    assert audit(output, tokenizer=Tokenizer())['status'] == 'passed'
+
+    rows[36]['req_time'] += 0.01
+    write_jsonl(path, rows)
+    manifest['file_sha256'][report['trace']] = sha256(path)
+    write_json(manifest_path, manifest)
+    assert audit(output, tokenizer=Tokenizer())['status'] == 'failed'
+
+
+@pytest.mark.parametrize('variant, replacement_range', [
+    ('all_long', (2048, 3500)), ('extend_short', (1256, 1768)),
+])
+def test_rank_burst_replacement_preserves_schedule_and_output_lengths(
+        rank_burst_dataset, tmp_path, variant, replacement_range):
+    _, source, _ = rank_burst_dataset
+    mixed = tmp_path / 'rank-burst-8s'
+    mixed_report = prepare_rank_burst(source, mixed, merge_burst_pairs=True, tokenizer=Tokenizer())
+    output = tmp_path / variant
+    report = prepare_rank_burst(mixed, output, tokenizer=Tokenizer(), **{variant: True})
+    original = read_jsonl(mixed / mixed_report['trace'])
+    path = output / report['trace']
+    rows = read_jsonl(path)
+    assert report['status'] == 'passed' and report['first_use_probes'] == 48
+    assert len(rows) == len(original) == 900
+    assert len({row['source_csv_line'] for row in rows}) == len(rows)
+    keys = ('req_id', 'req_time', 'burst_id', 'role', 'rank', 'adapter_id', 'output_len', 'prompt_recipe')
+    for before, after in zip(original, rows):
+        assert all(before[key] == after[key] for key in keys)
+        if before['input_len'] >= 2048:
+            assert before == after
+        else:
+            assert replacement_range[0] <= after['input_len'] <= replacement_range[1]
+
+    rows[0]['output_len'] += 1
+    write_jsonl(path, rows)
+    manifest_path = output / 'dataset_manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    manifest['file_sha256'][report['trace']] = sha256(path)
+    write_json(manifest_path, manifest)
+    assert audit(output, tokenizer=Tokenizer())['status'] == 'failed'
+
+
+def test_paired_burst_timelines_change_only_arrival_times(rank_burst_dataset, tmp_path, monkeypatch):
+    _, source, _ = rank_burst_dataset
+    mixed = tmp_path / 'rank-burst-8s'
+    prepare_rank_burst(source, mixed, merge_burst_pairs=True, tokenizer=Tokenizer())
+    reference = tmp_path / 'extended-short'
+    prepare_rank_burst(mixed, reference, extend_short=True, tokenizer=Tokenizer())
+    monkeypatch.setattr(prepare_paired_bursts, 'CLOCK_OFFSET_S', 0)
+    monkeypatch.setitem(prepare_paired_bursts.DEFINITION, 'azure_clock_offset_s', 0)
+    output = tmp_path / 'paired-bursts'
+    report = prepare_paired_bursts.prepare(reference, output, tokenizer=Tokenizer())
+    fixed_path, irregular_path = (output / path for path in report['traces'])
+    fixed, irregular = read_jsonl(fixed_path), read_jsonl(irregular_path)
+    assert report['status'] == 'passed' and len(fixed) == len(irregular) == 1800
+    assert len({row['source_csv_line'] for row in fixed}) == 1800
+    assert sum(row['role'] == 'probe' for row in fixed) == 48
+    assert [r['req_id'] for r in fixed] == list(range(1800))
+    assert all(a == dict(b, req_time=a['req_time']) for a, b in zip(fixed, irregular))
+    assert fixed[:72] == irregular[:72] and fixed[72:] != irregular[72:]
+    assert all(0 <= row['req_time'] < 300 for row in irregular)
+    assert Counter(int(row['req_time']) for row in fixed) == dict(enumerate([6] * 12 + ([4] * 16 + [10] * 8) * 12))
+    assert audit(output, tokenizer=Tokenizer())['status'] == 'passed'
+
+    irregular[73]['output_len'] += 1
+    write_jsonl(irregular_path, irregular)
+    manifest_path = output / 'dataset_manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    manifest['file_sha256'][report['traces'][1]] = sha256(irregular_path)
+    write_json(manifest_path, manifest)
+    assert audit(output, tokenizer=Tokenizer())['status'] == 'failed'
+
+
+def test_burst_recovery_reuses_lengths_and_release1_popularity(rank_burst_dataset, tmp_path, monkeypatch):
+    _, source, _ = rank_burst_dataset
+    mixed, extended = tmp_path / 'mixed', tmp_path / 'extended'
+    prepare_rank_burst(source, mixed, merge_burst_pairs=True, tokenizer=Tokenizer())
+    prepare_rank_burst(mixed, extended, extend_short=True, tokenizer=Tokenizer())
+    monkeypatch.setattr(prepare_paired_bursts, 'CLOCK_OFFSET_S', 0)
+    monkeypatch.setitem(prepare_paired_bursts.DEFINITION, 'azure_clock_offset_s', 0)
+    parent, output = tmp_path / 'paired', tmp_path / 'recovery'
+    paired = prepare_paired_bursts.prepare(extended, parent, tokenizer=Tokenizer())
+    report = prepare_burst_recovery.prepare(parent, output, tokenizer=Tokenizer())
+    path = output / report['trace']
+    rows, original = read_jsonl(path), read_jsonl(parent / paired['traces'][0])
+    manifest_path = output / 'dataset_manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    entry, = manifest['traces']
+    assert report['source_verified'] and report['unique_azure_length_rows'] == 1368
+    assert (entry['duration_s'], entry['target_rps'], len(rows)) == (300, 4.56, 1368)
+    assert [row['req_id'] for row in rows] == list(range(1368))
+    assert sorted(row['reference_req_id'] for row in rows) == list(range(1368))
+    assert [phase['kind'] for phase in entry['phases']] == ['warmup'] + ['burst', 'recovery'] * 9
+    assert entry['phases'][-1] == dict(kind='recovery', burst_id=8, start_s=276, duration_s=24, requests=64)
+    for row in rows:
+        before = original[row['reference_req_id']]
+        assert all(row[key] == before[key] for key in ('input_len', 'output_len', 'source_csv_line'))
+        if row['phase'] == 'burst':
+            assert (row['rank'] == 128) == (row['role'] == 'heavy')
+    assert report['role_counts']['heavy'] == 360
+    counts = Counter(row['adapter_id'] for row in rows)
+    expected = assign_labels(1368, build_catalog(manifest['catalog_seed']), 'production_reference', 2027, 'w00')
+    assert counts == Counter(expected) and len(counts) == 100
+    assert audit(output, tokenizer=Tokenizer())['status'] == 'passed'
+
+    rows[72]['req_time'] += .025
+    write_jsonl(path, rows)
+    manifest['file_sha256'][report['trace']] = sha256(path)
+    write_json(manifest_path, manifest)
+    assert audit(output, tokenizer=Tokenizer())['status'] == 'failed'
 
 
 @pytest.mark.parametrize('damage', ['checksum', 'source', 'label', 'time', 'length', 'catalog',

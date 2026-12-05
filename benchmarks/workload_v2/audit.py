@@ -54,20 +54,50 @@ def verify_source(source, manifest, bases):
     require(not remaining, 'Selected source rows were not found in the original CSV')
 
 
+def verify_assets(manifest, lengths, tokenizer):
+    model = Path(manifest['tokenizer']['path'])
+    for name, digest in manifest['tokenizer']['file_sha256'].items():
+        require(sha256(model / name) == digest, f'Tokenizer file changed: {name}')
+    if tokenizer is None:
+        from transformers import AutoTokenizer
+        tokenizer = AutoTokenizer.from_pretrained(str(model), local_files_only=True, use_fast=True)
+    for length in sorted(lengths):
+        require(len(tokenizer.encode(render_prompt(length))) == length, f'Wrong actual prompt length: {length}')
+    require(len(manifest['adapter_checks']) == 3
+            and {check['rank'] for check in manifest['adapter_checks']} == set(RANKS), 'Missing adapter identities')
+    for check in manifest['adapter_checks']:
+        require(check.get('weight_sha256') and check.get('config_sha256'), 'Missing adapter file hashes')
+        adapter = Path(check['adapter_dir'])
+        for name, digest in check['weight_sha256'].items():
+            require(sha256(adapter / name) == digest, f'Adapter weight changed: {name}')
+        require(sha256(adapter / 'adapter_config.json') == check['config_sha256'], 'Adapter config changed')
+
+
 def _audit(root, source_override=None, tokenizer=None):
     root = Path(root)
     manifest = json.loads((root / 'dataset_manifest.json').read_text())
     require(manifest['version'] == VERSION, 'Unsupported dataset version')
     require(manifest['prompt_recipe'] == PROMPT_RECIPE, 'Unsupported prompt recipe')
     require(manifest['within_rank_alpha'] == 1.0, 'Unexpected within-rank alpha')
-    require(manifest['rank_weights'] == {name: list(values) for name, values in SCENARIOS.items()},
-            'Scenario definitions differ from the versioned specification')
     for name, digest in manifest['file_sha256'].items():
         require(sha256(safe_path(root, name)) == digest, f'Artifact SHA-256 mismatch: {name}')
     catalog = json.loads(safe_path(root, manifest['catalog_path']).read_text())
     require(catalog == build_catalog(manifest['catalog_seed']), 'Adapter catalog/heat ordering differs')
     require(Counter(r['rank'] for r in catalog) == {16: 34, 64: 33, 128: 33}, 'Invalid adapter counts')
     source = Path(source_override or manifest['source']['path'])
+    if manifest.get('dataset_type') in ('controlled_rank_burst_v1', 'controlled_rank_burst_8s_v1',
+                                        'controlled_rank_burst_8s_all_long_v1',
+                                        'controlled_rank_burst_8s_extended_short_v1'):
+        from .prepare_rank_burst import verify_dataset
+        return verify_dataset(root, manifest, catalog, source, tokenizer)
+    if manifest.get('dataset_type') == 'controlled_rank_burst_paired_300s_v1':
+        from .prepare_paired_bursts import verify_dataset
+        return verify_dataset(root, manifest, catalog, source, tokenizer)
+    if manifest.get('dataset_type') == 'controlled_rank_burst_recovery_300s_v1':
+        from .prepare_burst_recovery import verify_dataset
+        return verify_dataset(root, manifest, catalog, source, tokenizer)
+    require(manifest['rank_weights'] == {name: list(values) for name, values in SCENARIOS.items()},
+            'Scenario definitions differ from the versioned specification')
     base_rows, lengths, last_end = {}, set(), -1
     for window in manifest['windows']:
         rows = read_jsonl(safe_path(root, window['path']))
@@ -96,23 +126,7 @@ def _audit(root, source_override=None, tokenizer=None):
         base_rows[window['window_id']] = rows
     print('Auditing original CSV identity and selected source rows...', flush=True)
     verify_source(source, manifest, base_rows)
-    model = Path(manifest['tokenizer']['path'])
-    for name, digest in manifest['tokenizer']['file_sha256'].items():
-        require(sha256(model / name) == digest, f'Tokenizer file changed: {name}')
-    if tokenizer is None:
-        from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(str(model), local_files_only=True, use_fast=True)
-    for length in sorted(lengths):
-        require(len(tokenizer.encode(render_prompt(length))) == length, f'Wrong actual prompt length: {length}')
-    require(len(manifest['adapter_checks']) == 3
-            and {check['rank'] for check in manifest['adapter_checks']} == set(RANKS), 'Missing adapter identities')
-    for check in manifest['adapter_checks']:
-        require(check.get('weight_sha256') and check.get('config_sha256'), 'Missing adapter file hashes')
-        for name, digest in check.get('weight_sha256', {}).items():
-            require(sha256(Path(check['adapter_dir']) / name) == digest, f'Adapter weight changed: {name}')
-        if 'config_sha256' in check:
-            require(sha256(Path(check['adapter_dir']) / 'adapter_config.json') == check['config_sha256'],
-                    'Adapter config changed')
+    verify_assets(manifest, lengths, tokenizer)
     expected = {(w['window_id'], seed, scenario, rate) for w in manifest['windows']
                 for seed in manifest['seeds'] for scenario in SCENARIOS for rate in manifest['rates']}
     actual, scenario_counts, adjacent_ranges = set(), {}, {}
