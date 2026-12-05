@@ -275,3 +275,40 @@ can outweigh a small locality loss on this trace, but these are two exploratory
 instrumented pairs, not confidence intervals or an uninstrumented performance
 claim. The next check should be another matched pair or a higher-load point
 before freezing the policy or claiming a general improvement.
+
+## 2026-12-04 Generalization Probe Setup (Before Production Promotion)
+
+Before promoting the guarded policy out of `SLORA_RESOURCE_SHADOW` (stripping
+per-request disk I/O and serialization into a production `--resource-routing-mode`
+CLI flag), run a minimal generalization A/B at 10 RPS under the current
+`batch_max_tokens = 8192` runtime:
+
+- Updated `benchmarks/workload_v2/resource_shadow.py` and `performance_run.py`
+  so `read_headers()` validates `limits['batch_max_tokens']` against the actual
+  server receipt (`serving_limits`) instead of hardcoding `3072`.
+- Added optional `--num-token` (default `15000`), `--w2` (default `0.4`), and
+  `--routing-capacity` (default `None`, using `batch_max_tokens`) CLI flags.
+- CPU regression (`test_resource_shadow.py` + workload_v2 suite: 237 passed) and
+  10 RPS `--dry-run` preflight passed.
+
+10 RPS exploratory A/B command:
+
+```bash
+conda activate slora
+cd /home/hzheng/S-LoRA
+
+for policy in baseline resource; do
+  env -u CUDA_VISIBLE_DEVICES \
+    TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+    python -m benchmarks.workload_v2.resource_shadow \
+      --run --gpu-ids 1,2 --cpu-adapter-cache --policy "$policy" \
+      --num-token 15000 --w2 0.4 \
+      --trace traces/w00_seed2027_production_reference_10rps.jsonl || break
+done
+```
+
+Decision gate for promoting to production (`--resource-routing-mode {off,guard,tiered}`):
+check `applied_switches`, `fallback_reasons['all_budgets_tight']`, P90 TTFT,
+admission delay, and cache hit rate via `--compare`. If `15000` cells is overly
+tight at 10 RPS (excessive `all_budgets_tight`), re-test with `--num-token 20000`
+or `24000`.

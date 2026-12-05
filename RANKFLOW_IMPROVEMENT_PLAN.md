@@ -59,6 +59,140 @@
 - 热点 adapter 主动复制暂缓研究，未启用或调整复制决策；FIX-02 仅补齐既有
   预加载入口的显存账目刷新和准入同步。
 
+## 论文主线（2026-11-30）
+
+### 第一部分：同构 GPU 上的 RankFlow 路由
+
+研究问题是，在相同硬件和模型上，rank 加权与活跃请求负载能否在混合 LoRA
+工作负载下改善调度，同时在高负载下保持接近基线的表现。主对照为 RR、TC
+（`token_count`）与完整 RankFlow（`rwpt_active` 加 adapter 缓存亲和）。当前
+机制验证沿用 L40 的 `beta=0.00954`、`C=132284` 和 `w2=0.4`。其中 `C` 是
+旧 `batch_max_tokens=3072` 配置下的校准候选，当前回放的组批上限为 8192。
+
+- 第一轮使用 300 秒 `fixed` 修复版，平均 4.56 RPS，共九轮 8 秒突发与 24 秒
+  恢复。RR 已观察到突发前的待首 token 积压没有逐轮增长。原 RR/RF 各有 1/2 条
+  连接错误，结束缓存统计缺失。下一步用容错提交 `883076b` 在 GPU 1、2 上按
+  RF、RR 顺序重跑，比较突发 P95 TTFT、恢复末的待首 token 请求数，以及路由时
+  缓存命中率、统计覆盖和 Worker 的 GPU adapter 加载次数。
+- 第二轮复用时间线和 adapter 序列，在每个突发内重新分配同一批 Azure 输入与
+  输出长度对，让不同 rank 组的长度分布接近。用同一条新 trace 做 TC/RF 对照，
+  测量长度差异受控时的收益，随后在 `irregular` 时间线上复验。
+
+### 第一部分扩充路线与校准勘误（2026-12-04/05）
+
+当前复盘发现，仅靠 `rwpt_active` 相对 `TC` 优势偏弱主要来自三点：
+1. L40 上 `beta=0.00954` 时 `ROUTING_SHADOW` 的同状态选卡分歧率仅约 12%，多数差异被 `w1=1.0` 亲和性掩盖；
+2. 真正拉高 P90/P95 TTFT 的另外两个瓶颈未进入正式路由：**统一内存池 KV 准入阻塞** 与 **亲和性锁死（Affinity Trap）下的局部拥塞**；
+3. 此前标定的 `C=132,284` 存在校准工具 Bug（见 [CAPACITY_CALIBRATION.md](benchmarks/workload_v2/CAPACITY_CALIBRATION.md)）：`capacity_sweep.py` 的 `make_phase_trace()` 将切片时间戳误除以整个 180 s 源时长，导致名义 5.5–8.0 RPS 实际变成 ~32 RPS 脉冲轰炸；将该虚高 `C` 直接配合旧 `w2=0.4` 使用，使打破缓存亲和的阈值放大到 `ΔRWPT* = 330,710`，基本压废了负载惩罚项。
+
+**收束后的第一部分三层主线（同构 3×L40，计算—显存联合路由与动态副本协同）**：
+- **第 1 层（已有底座）**：`RWPT-Active` + 因果精确状态闭环（FIX-01/02/03 + CHECK-01/02）。
+- **第 2 层（稳态/高压收益主力，优先验证转正）**：**统一内存池准入风险感知路由**（基于 [`resource_shadow.py`](slora/server/router/resource_shadow.py)）。此前 `w02/8 RPS` 双顺序探索性 A/B 仅改派 11–16/1440 请求，即录得 P90 TTFT 下降 **17.1% / 20.5%**、命中率仅降 0.28–1.53 pp。推进顺序：
+  - **第 0 步（当前）**：先在 `w00_seed2027_production_reference_10rps.jsonl`（`num_token=15000`、`batch_max_tokens=8192`）跑 1 对摸底 A/B，验证泛化性与 `all_budgets_tight` 比例（见 [RESOURCE_SHADOW.md](benchmarks/workload_v2/RESOURCE_SHADOW.md)）；同时用单卡修复版 `capacity_sweep.py` 重扫真实 `C`，并按 `w2 ≈ 1.0–2.0` 与拐点 `C` 成对配置。
+  - **第 1–4 步（摸底通过后）**：剥离诊断写盘 I/O 与热路径序列化，以默认关闭的 `--resource-routing-mode {off,guard,tiered}` 正式接入 `api_server.py` 与 `performance_replay.py`，在无诊断开销下做多 RPS / 突发正式消融。
+- **第 3 层（突发/偏斜创新主力，MoE 启发）**：**路由反事实冲突驱动的预算感知 LoRA 副本联动**（可选叠加集群冗余优先淘汰），借鉴 MoE 领域 CRAFT / Director / Zepp / EPLB-LPLB 思想，复用第 2 层统一内存池账目防止复制反噬 KV Cache，详细公式、MoE 文献脉络与 dLoRA / LoRAServe / Chameleon 边界见 [routing-coupled-lora-replication.md](docs/research/routing-coupled-lora-replication.md)。
+
+**参数与代码修复状态（2026-12-04，CPU 回归 237 passed）**：
+- 已修复 `benchmarks/workload_v2/capacity_sweep.py` 的时间戳压缩 Bug，补齐 `SLORA_REPLAY_BATCH_MAX_TOKENS` 透传与 `--num-token` 参数，并确认支持单卡 `--gpu-ids 1` 标定 `C`。
+- 已修复 `benchmarks/workload_v2/resource_shadow.py` 与 `performance_run.py` 的 `batch_max_tokens` 回执校验（适配 `8192`），新增 `--num-token / --w2 / --routing-capacity` 参数；`w00/10 RPS` `--dry-run` 通过。
+- `num_token` 口径：全量 100 个 adapter 占 27,520 cells，单请求均值 785 cells（P90 1,708 cells）。`15,000` cells 作为受控紧配额（~7.5 GB）与 8 RPS 同口径，若 10 RPS 下 `all_budgets_tight` 过高可增测 `20,000–24,000` cells 中配额。
+
+### 第二部分：异构 GPU 上的 LoRA 请求分配（研究草案）
+
+首选场景是多种 GPU 各自运行一个完整模型副本，由统一路由器分发请求。先回答
+同一对设备的相对服务能力是否随输入长度、rank 或 decode 压力而变化，以及
+考虑这些差异能否同时改善尾延迟和达标吞吐。
+
+- 逐卡 `C_i` 标定是建立异构路由基线的基础环节。同一个模型和三档 LoRA 在两类 GPU
+  上分别做单卡短测。先固定共同可运行的服务配置，测
+  不同输入长度与 rank 下的 prefill 时间、decode 每 token 时间，以及冷 adapter
+  的加载开销。再按卡型用短压力扫描估计各自的 `C_i`，同时记录可用 KV/LoRA
+  预算。`C_i` 度量负载压力，显存预算用于判断能否准入。
+- 混合 GPU 上先比较按实测速度加权的 RR、共享 `C` 的 RankFlow，以及逐 GPU
+  `C_i` 的 RankFlow。沿用共同的显存准入规则，比较 P95 TTFT、达标吞吐、逐卡
+  积压、GPU adapter 加载次数及缓存命中率。
+- 若跨卡速度比随请求类型明显变化，且这种变化会影响派发，再考虑按请求估时的
+  路由改进。估计各卡的排队、执行和冷加载时间，检验何时值得将请求交给已经
+  命中 adapter 的较慢副本。
+- 当前主机有三张 L40。可用同卡型不同内存池预算验证资源异构的代码路径。跨卡型
+  性能结论需要实际混合卡型。异构并行是另一条候选路线，适合研究单卡放不下模型
+  或模型跨卡执行时的分片与通信开销。
+
+#### Adapter 放置与复制（候选）
+
+与下文的选择性 LoRA 计算卸载同级。先用两轮静态放置实验估计在路由已考虑逐卡
+容量时，adapter 的驻留位置还能带来多少收益。选一张快卡和一张慢卡，以及两个
+同 rank、显存占用相同的 adapter。`X` 是热门 adapter，`Y` 是冷门 adapter。
+
+| 实验 | 快卡常驻 | 慢卡常驻 |
+|---|---|---|
+| A | `Y` | `X` |
+| B | `X` | `Y` |
+
+两轮用同一条 trace、同一套路由和逐卡 `C_i`，固定各卡的 KV 和 adapter 缓存预算
+及服务配置，只交换 `X`、`Y` 的常驻位置。两组都在整轮回放中维持指定驻留。若仅在
+开跑前预加载一次，则按初始布局实验解读。
+
+记录 `X` 的逐卡请求分布、缓存命中率、冷加载次数和耗时，比较全体请求的 P95 TTFT
+与达标吞吐，同时查看其他请求是否因快卡积压而等待更久。若两种布局的收益差异能
+稳定复现，再研究动态放置或复制的触发条件。
+
+#### 缓存未命中时选择性卸载 LoRA 计算（候选）
+
+主卡已接收请求但缺少 adapter，且辅助卡已驻留该 adapter 并有余量时，考虑由
+辅助卡计算 prefill 最前几层的 Q/K/V/O LoRA 增量，主卡执行基座模型并保留 KV。
+与此同时优先预取后续层的 adapter 权重，目标层权重就绪后由主卡继续计算 LoRA。
+辅助卡代算的层也需在主卡开始 decode 前加载到位。
+是否启用该路径取决于辅助卡排队、激活往返和同步的开销能否小于可隐藏的加载等待。
+
+先用现有双 L40 测锁页内存 H2D 和 GPU P2P 的实际拷贝耗时，以及前几层增量计算
+及同步的关键路径。对比主卡逐层 H2D 预取、逐层 P2P 取权重和辅助卡计算加预取。
+辅助卡可运行完整模型副本时，另对比直接把整个请求路由到已命中的辅助卡。
+固定 rank、输入长度、缓存初态和辅助卡占用，检查输出正确性、冷请求 TTFT、
+其他请求的 TPOT 和总传输量。双 L40 可验证机制，卡型差异带来的收益需用混合 GPU 测量。
+链路带宽可用 nvbandwidth 测量，关键路径则测实际张量尺寸在计算与拷贝并发下的延迟。
+[NVIDIA nvbandwidth](https://github.com/NVIDIA/nvbandwidth)
+
+#### 相关工作与可复用部分
+
+- AIBrix 公开逐副本容量路由。其 `load-balance` 用在途请求数估计当前负载，以平滑
+  后的输出 token 速率估计容量，再考虑空闲 KV 比例。引擎排队计数权重默认是 0。
+  可复用其评分做异构路由对照。在线速率受请求结构和分流量影响，`C_i` 仍以同条件
+  测量为依据。
+  [AIBrix 文档](https://aibrix.readthedocs.io/latest/features/model-serving/heterogeneous-gpu.html)
+- Mélange 公开按输入和输出长度分桶的测量脚本及 GPU 配置求解器。可复用测量设计，
+  在 RankFlow 中补测 rank、prefill 和 decode。[Mélange 仓库](https://github.com/tyler-griggs/melange-release)
+- GoodServe 提供逐副本在线估时和按截止时间调度的参考。论文称源码随补充材料提供，
+  下载入口待确认。[GoodServe 论文](https://arxiv.org/abs/2605.16867)
+- LoRAServe 用各 rank 下满足 SLO 的吞吐作为容量，按 adapter 需求做放置。结合
+  Mélange 的长度分桶，可检验不同 rank 与长度下的跨卡速度比能否用单个 `C_i` 表达。
+  其分布式 adapter 池和 GPUDirect RDMA 取权重可用于设计同机 P2P 对照。已有
+  `ReplicaManager` 提供驻留目录和预加载回调，P2P 数据路径待实现。论文基于 S-LoRA
+  实现，作者计划在录用后公开代码和 trace，发布入口待确认。
+  [LoRAServe 论文](https://arxiv.org/abs/2511.22880)
+- dLoRA 的动态放置和请求迁移可作为系统对照候选。可先借用放置思路，在不同显存预算
+  下依据 adapter 热度、大小及冷加载代价安排副本。本机已有 artifact，原复现脚本使用
+  Ray 和 `--use-dummy-weights`，真实权重复现待验证。[dLoRA 仓库](https://github.com/LLMServe/dLoRA-artifact)
+- Chameleon 在 S-LoRA 上实现了按访问频率、最近访问和大小计分的淘汰策略。可借鉴
+  其思路，通过实测的逐卡冷加载时间估计缓存未命中代价，并和 adapter 显存占用一起
+  用于评估副本放置。[Chameleon 会议论文](https://tianyin.github.io/pub/chameleon.pdf)
+- Toppings（早期预印本名为 CaraServe）可参考 CPU 接力和逐层预取的同步设计。
+  会议论文首页有 Available、Functional 和 Reproduced 徽章，下载入口待确认。
+  [Toppings 会议论文](https://www.usenix.org/system/files/atc25-li-suyi-toppings.pdf)
+- InfiniLoRA 可参考远端 LoRA 计算与基座计算的重叠设计。其验证范围为 MoE expert FFN，
+  公开实现入口及 Q/K/V/O 的收益待确认。[InfiniLoRA 论文](https://arxiv.org/abs/2604.07173)
+- PLoRA 比较了取权重、远端计算和只在远端计算 `xA`，按链路特性、rank 与批大小选策略。
+  论文以近存计算硬件和模拟为主。对应到 RankFlow，待验证的问题是同机 PCIe 下，
+  缓存未命中时辅助卡的短时接力能否比逐层预取进一步降低 TTFT。
+  [PLoRA 论文](https://arxiv.org/abs/2608.05483)
+- Hetis 可参考逐算子和链路的离线测量。传输模型以固定开销加按字节计的开销估计，
+  再按运行时状态调整分工。会议版 artifact 附录注明源码未公开。
+  [Hetis 会议版](https://doi.org/10.1145/3712285.3759784)
+- Helix 和 HexGen 均公开了异构模型并行实现。Helix 的离散事件模拟器可用于评估分片
+  和链路带宽对放置的影响，MILP 放置求解需要 Gurobi 许可证。
+  [Helix 仓库](https://github.com/Thesys-lab/Helix-ASPLOS25)、
+  [HexGen 仓库](https://github.com/Relaxed-System-Lab/HexGen)
+
 ## 处理顺序
 
 | 顺序 | 编号 | 事项 | 证据状态 | 处理状态 |
@@ -805,6 +939,15 @@ passed，24/24 HTTP 请求，Worker 0/1 各 12 个接收和成功结束；逐卡
 原始数据未改写，分析另存 run1/analysis_v1；没有修改默认 beta=0.00845、旧论文图
 或启动新 GPU 实验。正式 DP 路径适用性和性能基线仍待检查，记录见
 [LLAMA2_L40_CALIBRATION.md](benchmarks/rank_profile/LLAMA2_L40_CALIBRATION.md)。
+
+随后构建正式 DP 的 beta 适用性对照：6 RPS pilot（仅 A），以及 AB/BA 两轮套件。
+A=0.00845，B=0.00954；固定双卡、100 逻辑 adapter、15000 cells、w2=0.4 和
+同一 180 秒 trace，每个配置强制 fresh server，拒绝共享 GPU 和重型生命周期日志。
+输入指纹记录 trace/资产/映射/GPU/源码，另存每请求 SSE 与路由、时间分段 TTFT 和
+发送延迟，不预设 6 RPS 饱和或按旧 strategy-only 图表合并 beta。
+相关 CPU 回归 317 项通过，真实资产预检 1080 请求，rank 16/64/128 各 683/224/173；
+A/B 输入指纹一致，未启动 GPU。具体命令见
+[LLAMA2_BETA_COMPARISON.md](benchmarks/LLAMA2_BETA_COMPARISON.md)。
 
 2026-11-10 建立独立 `benchmarks/workload_v2/`：原始 CSV 连续有效请求提取、
 三档 rank 份额、rank 内 Zipf-1 热度、固定配额随机标签及全局时间缩放。

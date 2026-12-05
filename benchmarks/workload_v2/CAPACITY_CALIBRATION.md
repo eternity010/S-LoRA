@@ -118,3 +118,52 @@ python -m benchmarks.workload_v2.performance_replay \
 When the option is omitted, the implementation keeps the legacy
 `batch_max_tokens` normalization so existing TC and RWPT experiments remain
 reproducible.
+
+## 2026-12-04 Erratum and Single-GPU Re-Calibration Fix
+
+Code inspection on 2026-12-04 confirmed two issues in the first profile above
+(`routing_capacity = 132,284` RWPT):
+
+1. **Timestamp compression bug in `capacity_sweep.py`**: `make_phase_trace()`
+   previously divided sliced request timestamps (`source[:count]`, spanning
+   ~31–45 s) by the full 180 s source trace duration before scaling to 45 s.
+   Nominal 5.5–8.0 RPS phases were therefore compressed into the first 7.7–11.3 s
+   (~32 RPS burst), explaining the 18.30 s baseline P90 TTFT and inflated
+   `132,284` RWPT figure.
+2. **Scale mismatch with `w2 = 0.4` and outdated `batch_max_tokens`**: pairing
+   `C = 132,284` with `w2 = 0.4` raised the cache-affinity break-even threshold
+   to `ΔRWPT* = (w1 / w2) * C = 330,710`, suppressing load balancing even under
+   heavy overload. `capacity_sweep.py` also did not forward
+   `SLORA_REPLAY_BATCH_MAX_TOKENS` (`8192`) or accept `--num-token`.
+
+**Fixes applied (2026-12-04)**:
+- Fixed `make_phase_trace()` to normalize by the slice's own span into
+  `duration_s * (N - 1) / N`, with input/length validation and unit tests in
+  `benchmarks/workload_v2/tests/test_capacity_calibration.py`.
+- Added `--num-token` (default `15000`) and forwarded
+  `SLORA_REPLAY_BATCH_MAX_TOKENS` from `plan['startup']['batch_max_tokens']`.
+- Because `C` is a per-worker stability knee, single-GPU calibration is cleaner
+  (no cross-worker RR jitter or max-worker bias) and faster; halve `--rates`
+  relative to 2-GPU sweeps.
+- Once re-calibrated, pair `w2` with the true knee `C` intentionally (e.g.,
+  `w2 = 1.0` breaks affinity at `1.0 * C`, `w2 = 2.0` at `0.5 * C`) rather than
+  reusing legacy `w2 = 0.4` tuned for `batch_max_tokens = 3072`.
+
+Recommended single-GPU L40 re-calibration command:
+
+```bash
+conda activate slora
+cd /home/hzheng/S-LoRA
+
+env -u CUDA_VISIBLE_DEVICES \
+  TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  python -m benchmarks.workload_v2.capacity_sweep \
+    --dataset benchmarks/workload_v2/outputs/azure_llama2_v2_release1 \
+    --trace traces/w00_seed2027_production_reference_8rps.jsonl \
+    --gpu-ids 1 \
+    --num-token 15000 \
+    --rates 2 3 4 5 6 7 \
+    --warmup-seconds 15 \
+    --measure-seconds 45 \
+    --output /home/hzheng/rankflow-results/capacity-sweep/l40-1gpu-15000-v1
+```
