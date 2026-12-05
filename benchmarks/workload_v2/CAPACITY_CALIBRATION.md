@@ -145,11 +145,16 @@ Code inspection on 2026-12-04 confirmed two issues in the first profile above
 - Because `C` is a per-worker stability knee, single-GPU calibration is cleaner
   (no cross-worker RR jitter or max-worker bias) and faster; halve `--rates`
   relative to 2-GPU sweeps.
-- Once re-calibrated, pair `w2` with the true knee `C` intentionally (e.g.,
-  `w2 = 1.0` breaks affinity at `1.0 * C`, `w2 = 2.0` at `0.5 * C`) rather than
-  reusing legacy `w2 = 0.4` tuned for `batch_max_tokens = 3072`.
+- Once `C` is properly calibrated as 1.0 single-worker stable capacity unit
+  (with `w1 = 1.0`), `w2` acts as an explicit, tuning-free **policy preference
+  knob** rather than a per-trace searched hyperparameter: `1 / w2` is the maximum
+  extra load (in units of `C`) tolerated on a cached worker before sacrificing a
+  cache hit (`w2 = 1.0` is the neutral default; `0.5 / 1.0 / 2.0` can be shown as
+  a preference/sensitivity curve).
 
-Recommended single-GPU L40 re-calibration command:
+Lightweight (~3 min) single-GPU L40 re-calibration command (4 points straddling
+the single-worker knee; `--measure-seconds 25` guarantees multiple 10 s server
+snapshots without code changes):
 
 ```bash
 conda activate slora
@@ -162,8 +167,23 @@ env -u CUDA_VISIBLE_DEVICES \
     --trace traces/w00_seed2027_production_reference_8rps.jsonl \
     --gpu-ids 1 \
     --num-token 15000 \
-    --rates 2 3 4 5 6 7 \
-    --warmup-seconds 15 \
-    --measure-seconds 45 \
-    --output /home/hzheng/rankflow-results/capacity-sweep/l40-1gpu-15000-v1
+    --rates 2.5 3.5 4.5 5.5 \
+    --warmup-seconds 8 \
+    --measure-seconds 25 \
+    --output /home/hzheng/rankflow-results/capacity-sweep/l40-1gpu-15000-fast
 ```
+
+### Measured Single-GPU L40 Profile (2026-12-05, `batch_max_tokens = 8192`, `num_token = 15000`)
+
+Output directory: `/home/hzheng/rankflow-results/capacity-sweep/l40-1gpu-15000-fast`
+(`capacity_profile_last_stable.json`, GPU 1):
+
+| Single-GPU rate | Requests | P95 `RWPT_active` | P90 TTFT | Throughput | Note |
+|---:|---:|---:|---:|---:|---|
+| 2.5 RPS | 62 / 62 | 4,817.4 | 0.494 s | 2.36 RPS | `pending = 0` |
+| 3.5 RPS | 88 / 88 | **8,993.4** | **0.563 s** | 2.29 RPS | Last stable (`< 0.634 s` band, `pending = 0`) |
+| 4.5 RPS | 112 / 112 | 25,658.0 | 1.406 s | 2.90 RPS | Violation #1 (`active` hits ~16k pool cap, `pending > 0`) |
+| 5.5 RPS | 138 / 138 | 36,684.1 | 6.000 s | 3.41 RPS | Violation #2 (confirmed overload) |
+
+- Emitted parameter (`last-stable`): **`routing_capacity = 8,993.4` RWPT** (paired with neutral `w1 = 1.0, w2 = 1.0`).
+- Methodological boundaries: (1) `C` reflects effective single-worker capacity under the configured `num_token = 15000` unified pool quota rather than pure compute saturation; (2) 25 s phases with 10 s server snapshots yield 2–4 samples per point (sufficient for exploratory calibration; use 45 s or 1 s sampling + 0.5 RPS steps around 3.0–5.0 RPS for final publication tables).

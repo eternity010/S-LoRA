@@ -88,9 +88,15 @@
 **收束后的第一部分三层主线（同构 3×L40，计算—显存联合路由与动态副本协同）**：
 - **第 1 层（已有底座）**：`RWPT-Active` + 因果精确状态闭环（FIX-01/02/03 + CHECK-01/02）。
 - **第 2 层（稳态/高压收益主力，优先验证转正）**：**统一内存池准入风险感知路由**（基于 [`resource_shadow.py`](slora/server/router/resource_shadow.py)）。此前 `w02/8 RPS` 双顺序探索性 A/B 仅改派 11–16/1440 请求，即录得 P90 TTFT 下降 **17.1% / 20.5%**、命中率仅降 0.28–1.53 pp。推进顺序：
-  - **第 0 步（当前）**：先在 `w00_seed2027_production_reference_10rps.jsonl`（`num_token=15000`、`batch_max_tokens=8192`）跑 1 对摸底 A/B，验证泛化性与 `all_budgets_tight` 比例（见 [RESOURCE_SHADOW.md](benchmarks/workload_v2/RESOURCE_SHADOW.md)）；同时用单卡修复版 `capacity_sweep.py` 重扫真实 `C`，并按 `w2 ≈ 1.0–2.0` 与拐点 `C` 成对配置。
+  - **第 0 步（当前）**：已完成单卡轻量 `capacity_sweep.py` 重扫（GPU 1，`num_token=15000`、`batch_max_tokens=8192`、`rates=2.5/3.5/4.5/5.5`），`last-stable` 标定得 **`C = 8,993.4` RWPT**（见 [CAPACITY_CALIBRATION.md](benchmarks/workload_v2/CAPACITY_CALIBRATION.md)）；下一步在 `w00_seed2027_production_reference_10rps.jsonl` 上以 `C = 8993.4`、中性 `w2 = 1.0` 跑 1 对摸底 A/B，验证泛化性与 `all_budgets_tight` 比例（见 [RESOURCE_SHADOW.md](benchmarks/workload_v2/RESOURCE_SHADOW.md)）。
   - **第 1–4 步（摸底通过后）**：剥离诊断写盘 I/O 与热路径序列化，以默认关闭的 `--resource-routing-mode {off,guard,tiered}` 正式接入 `api_server.py` 与 `performance_replay.py`，在无诊断开销下做多 RPS / 突发正式消融。
 - **第 3 层（突发/偏斜创新主力，MoE 启发）**：**路由反事实冲突驱动的预算感知 LoRA 副本联动**（可选叠加集群冗余优先淘汰），借鉴 MoE 领域 CRAFT / Director / Zepp / EPLB-LPLB 思想，复用第 2 层统一内存池账目防止复制反噬 KV Cache，详细公式、MoE 文献脉络与 dLoRA / LoRAServe / Chameleon 边界见 [routing-coupled-lora-replication.md](docs/research/routing-coupled-lora-replication.md)。
+
+**`C` 与 `w2` 的职责定位（免网格搜索超参）**：
+- 在评分公式 $S_i(r) = \mathbb{I}(a \in \mathcal{C}_i) - w_2 \cdot \frac{\text{RWPT}^{\text{act}}_i}{C}$（固定 $w_1 = 1.0$）中：
+  - **$C$ 是硬件/模型标定常数**：将底层 RWPT 归一化为「单卡稳定满载单位」，吸收不同 GPU 算力尺度差异；
+  - **$w_2$ 是显式的策略偏好旋钮（Policy Knob），而非需对每条 trace 搜索最优值的超参**：$1 / w_2$ 直接表示「为保住一次缓存命中，最多容忍命中卡比空闲卡多承担几个稳定满载单位 $C$ 的负载」（默认中性值直接取 `w2 = 1.0`，消融时仅展示如 `0.5 / 1.0 / 2.0` 的偏好权衡与鲁棒性）；
+  - 当命中卡逼近显存瓶颈或长期停留在 $(0, 1/w_2)$ 容忍带内时，分别由**第 2 层显存准入护栏**与**第 3 层异步副本联动**介入，无需扭曲全局 $w_2$。
 
 **参数与代码修复状态（2026-12-04，CPU 回归 237 passed）**：
 - 已修复 `benchmarks/workload_v2/capacity_sweep.py` 的时间戳压缩 Bug，补齐 `SLORA_REPLAY_BATCH_MAX_TOKENS` 透传与 `--num-token` 参数，并确认支持单卡 `--gpu-ids 1` 标定 `C`。
