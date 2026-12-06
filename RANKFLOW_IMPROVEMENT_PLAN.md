@@ -103,6 +103,16 @@
 - 已修复 `benchmarks/workload_v2/resource_shadow.py` 与 `performance_run.py` 的 `batch_max_tokens` 回执校验（适配 `8192`），新增 `--num-token / --w2 / --routing-capacity` 参数；`w00/10 RPS` `--dry-run` 通过。
 - `num_token` 口径：全量 100 个 adapter 占 27,520 cells，单请求均值 785 cells（P90 1,708 cells）。`15,000` cells 作为受控紧配额（~7.5 GB）与 8 RPS 同口径，若 10 RPS 下 `all_budgets_tight` 过高可增测 `20,000–24,000` cells 中配额。
 
+**第 2 层正式转正、保亲和修正与异构突发四组消融（2026-12-06，提交 `9de016e` / `b82403e` / `db8c487`）**：
+- **转正与盲区消除**：新增纯内存零写盘 [`resource_routing.py`](slora/server/router/resource_routing.py)（`--resource-routing-mode {off,guard,tiered}`），并在 [`gpu_worker.py`](slora/server/router/gpu_worker.py) 释放 `_adapter_memory_lock` 后立即 `report_now()`，使路由端可比状态覆盖率从 `30.8%~41.8%` 升至 **`99.5%~99.9%`**。
+- **稳态边界与保亲和修正**：实测揭示在 100 个 adapter 远超单卡池容量时，无门槛跨卡改派会制造跨卡重复副本、挤压有效缓存容量；收紧为「同缓存零损失优选（含双紧 `>=1024` cells 缺口避障）+ 单边命中高门槛冷却熔断」后，`w02 / 8 RPS` 稳态命中数恢复至 `737`（与 `TC` `742` 持平），P90 TTFT 从修前 `3.216s` 降至 `2.783s`。
+- **反混淆异构突发四组正式消融**（`azure_llama2_v2_hetero_rank_burst_200s`，`seed 2027`，GPUs `0,1`，突发期 `rank-128` 原始输入均值 `1129` 短于 `rank-16` 的 `1544`）：
+  - `RR`：命中 `33.8%` | Avg `1.859s` | P90 `5.426s` | P95 `5.980s` | P99 `7.637s`；
+  - `TC`：命中 `49.9%` | Avg `1.614s` | P90 `5.036s` | P95 `5.951s` | P99 `9.483s`（出现单卡显存准入死锁，P99 慢于 `RR`）；
+  - `RankFlow`（仅第 1 层）：命中 `48.8%` | Avg `1.528s` | **P90 `4.496s`（相对 `TC` `-10.7%`）** | P95 `5.579s` | P99 `7.970s`；
+  - **`RankFlow + Guard`（第 1+2 层）**：**命中 `49.8%`（零缓存退化）** | **Avg `1.500s`（`-7.1%`）** | **P90 `4.616s`（`-8.3%`）** | **P95 `5.318s`（`-10.6%`）** | **P99 `6.981s`（`-26.4%`）**；其中 `specialist_r128` P95 TTFT 降 **`-31.8%`**，恢复期 P99 TTFT 降 **`-41.0%`**，同时 `blocked_cache_breaks = 19` 明确标出待第 3 层异步预复制消解的单副本热点冲突。
+- 完整数据表、分阶段拆解、Cycle C5 案例回放与复现命令见 [HETERO_RANK_BURST.md](benchmarks/workload_v2/HETERO_RANK_BURST.md)。
+
 ### 第二部分：异构 GPU 上的 LoRA 请求分配（研究草案）
 
 首选场景是多种 GPU 各自运行一个完整模型副本，由统一路由器分发请求。先回答
