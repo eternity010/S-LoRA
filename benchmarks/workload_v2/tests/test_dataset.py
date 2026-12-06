@@ -14,9 +14,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from benchmarks.trace import load_jsonl_trace_requests
-from benchmarks.workload_v2 import prepare_burst_recovery, prepare_paired_bursts
+from benchmarks.workload_v2 import prepare_burst_recovery, prepare_hetero_rank_burst, prepare_paired_bursts
 from benchmarks.workload_v2.audit import audit, verify_source
-from benchmarks.workload_v2.common import (PROMPT_RECIPE, RANKS, SCENARIOS, allocate, assign_labels,
+from benchmarks.workload_v2.common import (PROMPT_RECIPE, RANKS, SCENARIOS, VERSION, allocate, assign_labels,
     build_catalog, read_jsonl, render_prompt, sha256, trace_statistics, write_json, write_jsonl)
 from benchmarks.workload_v2.generate import extract_windows, generate
 from benchmarks.workload_v2.prepare_rank_burst import prepare as prepare_rank_burst
@@ -344,6 +344,67 @@ def test_burst_recovery_reuses_lengths_and_release1_popularity(rank_burst_datase
     rows[72]['req_time'] += .025
     write_jsonl(path, rows)
     manifest['file_sha256'][report['trace']] = sha256(path)
+    write_json(manifest_path, manifest)
+    assert audit(output, tokenizer=Tokenizer())['status'] == 'failed'
+
+
+def test_hetero_rank_burst_enforces_anti_confounder_and_audit(inputs, tmp_path):
+    args, checks = inputs
+    source = tmp_path / 'hetero_source.csv'
+    origin = datetime(2024, 5, 12, tzinfo=timezone.utc)
+    with source.open('w', newline='') as handle:
+        writer = csv.DictWriter(handle, fieldnames=['TIMESTAMP', 'ContextTokens', 'GeneratedTokens'])
+        writer.writeheader()
+        for i in range(1800):
+            ts = (origin + timedelta(milliseconds=i * 100)).isoformat()
+            if i < 400:
+                writer.writerow(dict(TIMESTAMP=ts, ContextTokens=950 + (i % 350), GeneratedTokens=130 + (i % 120)))
+            elif i < 900:
+                writer.writerow(dict(TIMESTAMP=ts, ContextTokens=1280 + (i % 420), GeneratedTokens=10 + (i % 20)))
+            else:
+                writer.writerow(dict(TIMESTAMP=ts, ContextTokens=320 + (i % 380), GeneratedTokens=10 + (i % 35)))
+
+    ref_dir = tmp_path / 'ref'
+    ref_dir.mkdir()
+    catalog = build_catalog(2027)
+    write_json(ref_dir / 'adapter_catalog.json', catalog)
+    ref_manifest = dict(
+        version=VERSION,
+        prompt_recipe=PROMPT_RECIPE,
+        within_rank_alpha=1.0,
+        catalog_seed=2027,
+        catalog_path='adapter_catalog.json',
+        tokenizer=dict(path=str(args.tokenizer), file_sha256={
+            'config.json': sha256(args.tokenizer / 'config.json'),
+            'tokenizer.json': sha256(args.tokenizer / 'tokenizer.json'),
+        }),
+        adapter_checks=checks,
+        source=dict(path=str(source), local_sha256=sha256(source)),
+        file_sha256={'adapter_catalog.json': sha256(ref_dir / 'adapter_catalog.json')},
+    )
+    write_json(ref_dir / 'dataset_manifest.json', ref_manifest)
+    write_json(ref_dir / 'audit_report.json', dict(
+        status='passed', errors=[], warnings=[], source_verified=True,
+        manifest_sha256=sha256(ref_dir / 'dataset_manifest.json'),
+    ))
+
+    output = tmp_path / 'hetero_out'
+    report = prepare_hetero_rank_burst.prepare(ref_dir, output, tokenizer=Tokenizer())
+    assert report['status'] == 'passed' and report['trace_count'] == 3
+    for seed_key, means in report['burst_mean_input_len'].items():
+        assert means['specialist_r128'] < means['extraction_r16']
+    trace_rel = report['traces'][0]
+    rows = read_jsonl(output / trace_rel)
+    assert len(rows) == 1000
+    assert {r['adapter_id'] for r in rows} == set(range(100))
+    assert len({r['source_csv_line'] for r in rows}) == 1000
+
+    # Tampering a length fails audit even if file_sha256 is recomputed
+    rows[50]['output_len'] += 1
+    write_jsonl(output / trace_rel, rows)
+    manifest_path = output / 'dataset_manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    manifest['file_sha256'][trace_rel] = sha256(output / trace_rel)
     write_json(manifest_path, manifest)
     assert audit(output, tokenizer=Tokenizer())['status'] == 'failed'
 

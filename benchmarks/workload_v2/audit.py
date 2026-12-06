@@ -96,6 +96,9 @@ def _audit(root, source_override=None, tokenizer=None):
     if manifest.get('dataset_type') == 'controlled_rank_burst_recovery_300s_v1':
         from .prepare_burst_recovery import verify_dataset
         return verify_dataset(root, manifest, catalog, source, tokenizer)
+    if manifest.get('dataset_type') == 'controlled_hetero_rank_burst_200s_v1':
+        from .prepare_hetero_rank_burst import verify_dataset
+        return verify_dataset(root, manifest, catalog, source, tokenizer)
     require(manifest['rank_weights'] == {name: list(values) for name, values in SCENARIOS.items()},
             'Scenario definitions differ from the versioned specification')
     base_rows, lengths, last_end = {}, set(), -1
