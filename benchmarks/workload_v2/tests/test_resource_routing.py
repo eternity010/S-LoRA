@@ -127,14 +127,14 @@ def test_guard_matches_shadow_policy_and_tiered_upgrades_intermediate_tiers(
         sampling_params=dict(max_new_tokens=128),
     )
 
-    guard_ctl = prod.ResourceRoutingController('guard', router)
+    guard_ctl = prod.ResourceRoutingController('guard', router, cache_preserving=False)
     picked_guard = router.select_worker(
         '/adapters/r64',
         refine_worker=lambda base, cands: guard_ctl.refine_worker(raw_req, base, cands, router, tracker),
     )
     assert picked_guard == expected_guard
 
-    # Verify 100% equivalence between guard mode and resource_shadow policy='resource'
+    # Verify 100% equivalence between legacy guard mode and resource_shadow policy='resource'
     s0_sh = make_state(0, protocol=shadow.PROTOCOL, run_id='r', total=pool_0, resident=res_0, load=0, report_time=100.0)
     s1_sh = make_state(1, protocol=shadow.PROTOCOL, run_id='r', total=pool_1, resident=res_1, load=500, report_time=100.0)
     sh_settings = dict(
@@ -153,12 +153,87 @@ def test_guard_matches_shadow_policy_and_tiered_upgrades_intermediate_tiers(
     sh_picked = shadow.policy_decision(row, sh_eval, 'resource')['expected_worker']
     assert picked_guard == sh_picked
 
-    tiered_ctl = prod.ResourceRoutingController('tiered', router)
+    tiered_ctl = prod.ResourceRoutingController('tiered', router, cache_preserving=False)
     picked_tiered = router.select_worker(
         '/adapters/r64',
         refine_worker=lambda base, cands: tiered_ctl.refine_worker(raw_req, base, cands, router, tracker),
     )
     assert picked_tiered == expected_tiered
+
+
+def test_cache_preserving_guard_protects_hits_and_rescues_same_cache_deficits(monkeypatch):
+    now = [200.0]
+    monkeypatch.setattr(prod.time, 'time', lambda: now[0])
+
+    cfg = RoutingConfig(
+        strategy='adapter-aware', load_metric='rwpt_active',
+        w1=1.0, w2=0.4, w3=0.0, profiled_rank_beta=0.00954, routing_capacity=8993.4,
+    )
+    router = AdapterAwareRouter(2, cfg)
+    router.set_adapter_ranks({'/adapters/r64': 64})
+    tracker = DispatchTracker(2, 'epoch-1')
+    ctl = prod.ResourceRoutingController('guard', router)
+
+    raw_req = dict(
+        request_id='req-new',
+        adapter_dir='/adapters/r64',
+        prompt_ids=[1] * 512,
+        sampling_params=dict(max_new_tokens=128),
+    )
+
+    # Case 1: Shallow 1->0 higher (deficit < 2048) MUST NOT break cache hit!
+    s0 = make_state(0, total=896, resident={'/adapters/r64': 256}, live=300, load=0, report_time=199.9)
+    s1 = make_state(1, total=4096, resident={}, load=500, report_time=199.9)
+    router.update_worker_state(0, s0)
+    router.update_worker_state(1, s1)
+    picked = router.select_worker(
+        '/adapters/r64',
+        refine_worker=lambda base, cands: ctl.refine_worker(raw_req, base, cands, router, tracker),
+    )
+    assert picked == 0
+    assert ctl.get_stats()['blocked_cache_breaks'] == 1
+    assert ctl.get_stats()['applied_switches'] == 0
+
+    # Case 2: Same-cache (0->0 both cold) in all_budgets_tight where W1 has >=1024 smaller KV deficit -> switches 0->1!
+    w0_q = [make_meta('q0', rank=64, length=2400, max_out=400, seq=1)]
+    w1_q = [make_meta('q1', rank=64, length=700, max_out=200, seq=1)]
+    s0 = make_state(0, total=1500, resident={}, waiting=w0_q, load=100, report_time=199.9)
+    s1 = make_state(1, total=1500, resident={}, waiting=w1_q, load=200, report_time=199.9)
+    router.update_worker_state(0, s0)
+    router.update_worker_state(1, s1)
+    picked = router.select_worker(
+        '/adapters/r64',
+        refine_worker=lambda base, cands: ctl.refine_worker(raw_req, base, cands, router, tracker),
+    )
+    assert picked == 1
+    assert ctl.get_stats()['tight_deficit_switches'] == 1
+    assert ctl.get_stats()['same_cache_switches'] == 1
+
+    # Case 3: Severe 1->0 emergency stall (deficit >= 2048, target headroom >= 1536) switches once, then respects cooldown!
+    w0_heavy = [make_meta('h0', rank=64, length=2600, max_out=600, seq=1)]
+    s0 = make_state(0, total=1500, resident={'/adapters/r64': 256}, waiting=w0_heavy, load=0, report_time=199.9)
+    s1 = make_state(1, total=4096, resident={}, load=200, report_time=199.9)
+    router.update_worker_state(0, s0)
+    router.update_worker_state(1, s1)
+    picked_1 = router.select_worker(
+        '/adapters/r64',
+        refine_worker=lambda base, cands: ctl.refine_worker(raw_req, base, cands, router, tracker),
+    )
+    assert picked_1 == 1
+    assert ctl.get_stats()['cache_break_switches'] == 1
+
+    # Within 2.0s cooldown, second 1->0 request stays on cached W0:
+    now[0] = 200.5
+    s0.worker_report_time = 200.4
+    s1.worker_report_time = 200.4
+    router.update_worker_state(0, s0)
+    router.update_worker_state(1, s1)
+    picked_2 = router.select_worker(
+        '/adapters/r64',
+        refine_worker=lambda base, cands: ctl.refine_worker(raw_req, base, cands, router, tracker),
+    )
+    assert picked_2 == 0
+    assert ctl.get_stats()['blocked_cache_breaks'] == 2
 
 
 def test_dp_manager_guard_runs_purely_in_memory_and_resets_stats(manager, tmp_path, monkeypatch):
@@ -168,7 +243,8 @@ def test_dp_manager_guard_runs_purely_in_memory_and_resets_stats(manager, tmp_pa
     manager.router.set_adapter_ranks({'adapter': 64})
     now = time.time()
 
-    s0 = make_state(0, total=896, resident={'adapter': 256}, live=640, load=0, report_time=now)
+    # Same-cache (both cold) where W0 is higher (tight) and W1 is lower -> zero-cache-loss switch 0 -> 1
+    s0 = make_state(0, total=300, resident={}, live=250, load=0, report_time=now)
     s1 = make_state(1, total=4096, resident={}, load=100, report_time=now)
     for s in (s0, s1):
         s.routing_epoch = manager._routing_epoch
@@ -181,6 +257,8 @@ def test_dp_manager_guard_runs_purely_in_memory_and_resets_stats(manager, tmp_pa
     stats = manager._resource_routing.get_stats()
     assert stats['evaluations'] == 1
     assert stats['applied_switches'] == 1
+    assert stats['same_cache_switches'] == 1
+    assert stats['cache_break_switches'] == 0
     assert stats['switch_transitions'] == {'higher->lower': 1}
     assert [sender.send_json.await_count for sender in manager.request_senders] == [0, 1]
     assert manager._dispatch_tracker.pending[1][1].batch_request['request_id'] == 'r-mem-1'

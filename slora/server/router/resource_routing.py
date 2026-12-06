@@ -13,6 +13,10 @@ PROTOCOL = 'resource-routing-v1'
 RESOURCE_ROUTING_MODES = ('off', 'guard', 'tiered')
 DEFAULT_MAX_REQUESTS = 256
 DEFAULT_MAX_REPORT_AGE_S = 0.5
+DEFAULT_TIGHT_DEFICIT_MARGIN_CELLS = 1024
+DEFAULT_EMERGENCY_DEFICIT_CELLS = 2048
+DEFAULT_EMERGENCY_HEADROOM_CELLS = 1536
+DEFAULT_CACHE_BREAK_COOLDOWN_S = 2.0
 
 logger = logging.getLogger(__name__)
 
@@ -189,6 +193,8 @@ def evaluate_worker_risk(state, pending_entries, request, *, epoch, captured_at,
         kv_peak_budget=peak,
         kv_budget_keep_cache=retained_budget,
         kv_budget_max_reclaim=reclaimed_budget,
+        reclaim_deficit=peak - reclaimed_budget,
+        retain_headroom=retained_budget - peak,
         reclaimable_cells_upper_bound=reclaimable,
         concurrency_allowed=slots_ok,
         report_age_s=age,
@@ -199,14 +205,33 @@ class ResourceRoutingController:
     """In-memory admission-risk controller for AdapterAwareRouter."""
 
     def __init__(self, mode, router, *, max_requests=DEFAULT_MAX_REQUESTS,
-                 max_report_age_s=DEFAULT_MAX_REPORT_AGE_S):
+                 max_report_age_s=DEFAULT_MAX_REPORT_AGE_S,
+                 cache_preserving=True,
+                 tight_deficit_margin_cells=DEFAULT_TIGHT_DEFICIT_MARGIN_CELLS,
+                 emergency_deficit_cells=DEFAULT_EMERGENCY_DEFICIT_CELLS,
+                 emergency_headroom_cells=DEFAULT_EMERGENCY_HEADROOM_CELLS,
+                 cache_break_cooldown_s=DEFAULT_CACHE_BREAK_COOLDOWN_S):
         validate_mode(mode, router.config)
         require(mode != 'off', 'ResourceRoutingController should only be created when mode != "off"')
         require(type(max_requests) is int and 1 <= max_requests <= 1024, 'Invalid max_requests')
         require(0 < max_report_age_s <= 5, 'Invalid max_report_age_s')
+        require(type(cache_preserving) is bool, 'cache_preserving must be boolean')
+        require(type(tight_deficit_margin_cells) is int and tight_deficit_margin_cells >= 0,
+                'Invalid tight_deficit_margin_cells')
+        require(type(emergency_deficit_cells) is int and emergency_deficit_cells >= 0,
+                'Invalid emergency_deficit_cells')
+        require(type(emergency_headroom_cells) is int and emergency_headroom_cells >= 0,
+                'Invalid emergency_headroom_cells')
+        require(type(cache_break_cooldown_s) in (int, float) and cache_break_cooldown_s >= 0,
+                'Invalid cache_break_cooldown_s')
         self.mode = mode
         self.max_requests = max_requests
         self.max_report_age_s = max_report_age_s
+        self.cache_preserving = cache_preserving
+        self.tight_deficit_margin_cells = tight_deficit_margin_cells
+        self.emergency_deficit_cells = emergency_deficit_cells
+        self.emergency_headroom_cells = emergency_headroom_cells
+        self.cache_break_cooldown_s = float(cache_break_cooldown_s)
         self.reset_stats()
 
     def reset_stats(self):
@@ -214,25 +239,41 @@ class ResourceRoutingController:
         self.comparable_decisions = 0
         self.actionable_decisions = 0
         self.applied_switches = 0
+        self.same_cache_switches = 0
+        self.tight_deficit_switches = 0
+        self.cache_break_switches = 0
+        self.blocked_cache_breaks = 0
         self.fallback_counts = Counter()
         self.unknown_reason_counts = Counter()
         self.switch_transitions = Counter()
+        self.switch_reasons = Counter()
+        self._last_cache_break_at = {}
 
     def get_stats(self):
         return dict(
             protocol=PROTOCOL,
             mode=self.mode,
+            cache_preserving=self.cache_preserving,
             max_requests=self.max_requests,
             max_report_age_s=self.max_report_age_s,
+            tight_deficit_margin_cells=self.tight_deficit_margin_cells,
+            emergency_deficit_cells=self.emergency_deficit_cells,
+            emergency_headroom_cells=self.emergency_headroom_cells,
+            cache_break_cooldown_s=self.cache_break_cooldown_s,
             evaluations=self.evaluations,
             comparable_decisions=self.comparable_decisions,
             comparable_coverage=(self.comparable_decisions / self.evaluations if self.evaluations else 0.0),
             actionable_decisions=self.actionable_decisions,
             actionable_coverage=(self.actionable_decisions / self.evaluations if self.evaluations else 0.0),
             applied_switches=self.applied_switches,
+            same_cache_switches=self.same_cache_switches,
+            tight_deficit_switches=self.tight_deficit_switches,
+            cache_break_switches=self.cache_break_switches,
+            blocked_cache_breaks=self.blocked_cache_breaks,
             fallback_counts=dict(self.fallback_counts),
             unknown_reason_counts=dict(self.unknown_reason_counts),
             switch_transitions=dict(self.switch_transitions),
+            switch_reasons=dict(self.switch_reasons),
         )
 
     def refine_worker(self, request, baseline, ranked_candidates, router, tracker):
@@ -275,22 +316,93 @@ class ResourceRoutingController:
 
         self.comparable_decisions += 1
         min_level = min(risks[wid]['level'] for wid in ranked_candidates)
-        if min_level == 2:
+        base_risk = risks[baseline]
+
+        if not self.cache_preserving:
+            if min_level == 2:
+                self.fallback_counts['all_budgets_tight'] += 1
+                return baseline
+            self.actionable_decisions += 1
+            selected = baseline
+            if self.mode == 'guard':
+                if base_risk['status'] == 'higher' and min_level == 0:
+                    selected = next(wid for wid in ranked_candidates if risks[wid]['level'] == 0)
+            elif self.mode == 'tiered':
+                if min_level < base_risk['level']:
+                    selected = next(wid for wid in ranked_candidates if risks[wid]['level'] == min_level)
+            if selected != baseline:
+                self.applied_switches += 1
+                transition = f"{base_risk['status']}->{risks[selected]['status']}"
+                self.switch_transitions[transition] += 1
+                self.switch_reasons['legacy_risk_tier'] += 1
+            return selected
+
+        has_map = {
+            wid: bool(adapter_dir and router.worker_states[wid].has_adapter(adapter_dir))
+            for wid in ranked_candidates
+        }
+        base_has = has_map[baseline]
+        same_or_better = [wid for wid in ranked_candidates if (not base_has) or has_map[wid]]
+        min_same_level = min(risks[wid]['level'] for wid in same_or_better)
+
+        selected = baseline
+        reason = None
+
+        # 1. Cache-preserving switches (0->0, 1->1, or 0->1): zero cache-hit loss.
+        if self.mode == 'guard':
+            if base_risk['level'] == 2 and min_same_level < 2:
+                selected = next(wid for wid in same_or_better if risks[wid]['level'] == min_same_level)
+                reason = 'same_cache_risk_tier'
+        elif self.mode == 'tiered':
+            if min_same_level < base_risk['level']:
+                selected = next(wid for wid in same_or_better if risks[wid]['level'] == min_same_level)
+                reason = 'same_cache_risk_tier'
+
+        if selected == baseline and base_risk['level'] == 2:
+            tight_cands = [
+                wid for wid in same_or_better
+                if wid != baseline
+                and risks[wid]['concurrency_allowed']
+                and (base_risk['reclaim_deficit'] - risks[wid]['reclaim_deficit'] >= self.tight_deficit_margin_cells)
+            ]
+            if tight_cands:
+                selected = min(
+                    tight_cands,
+                    key=lambda wid: (risks[wid]['reclaim_deficit'], ranked_candidates.index(wid)),
+                )
+                reason = 'same_cache_tight_deficit'
+
+        # 2. Emergency cache-breaking spillover (1->0): only on severe stall + target keep-cache headroom + cooldown.
+        if selected == baseline and base_has and base_risk['level'] == 2:
+            cold_lower = [wid for wid in ranked_candidates if not has_map[wid] and risks[wid]['level'] == 0]
+            if cold_lower:
+                eligible = [
+                    wid for wid in cold_lower
+                    if base_risk['reclaim_deficit'] >= self.emergency_deficit_cells
+                    and risks[wid]['retain_headroom'] >= self.emergency_headroom_cells
+                    and (captured_at - self._last_cache_break_at.get(wid, -1e9)) >= self.cache_break_cooldown_s
+                ]
+                if eligible:
+                    selected = eligible[0]
+                    reason = 'emergency_cache_break'
+                    self._last_cache_break_at[selected] = captured_at
+                else:
+                    self.blocked_cache_breaks += 1
+
+        if min_level == 2 and selected == baseline:
             self.fallback_counts['all_budgets_tight'] += 1
             return baseline
 
         self.actionable_decisions += 1
-        base_risk = risks[baseline]
-        selected = baseline
-        if self.mode == 'guard':
-            if base_risk['status'] == 'higher' and min_level == 0:
-                selected = next(wid for wid in ranked_candidates if risks[wid]['level'] == 0)
-        elif self.mode == 'tiered':
-            if min_level < base_risk['level']:
-                selected = next(wid for wid in ranked_candidates if risks[wid]['level'] == min_level)
-
         if selected != baseline:
             self.applied_switches += 1
+            if reason == 'emergency_cache_break':
+                self.cache_break_switches += 1
+            else:
+                self.same_cache_switches += 1
+                if reason == 'same_cache_tight_deficit':
+                    self.tight_deficit_switches += 1
             transition = f"{base_risk['status']}->{risks[selected]['status']}"
             self.switch_transitions[transition] += 1
+            self.switch_reasons[reason] += 1
         return selected
