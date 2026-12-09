@@ -126,6 +126,12 @@ class GPUWorker:
         validate_mode(self._resource_routing_mode)
         if self._resource_routing_mode != 'off' and self._resource_shadow_options is not None:
             raise ValueError('resource_routing_mode cannot be combined with SLORA_RESOURCE_SHADOW')
+        from .replica_manager import validate_replication_mode
+        raw_rep_mode = getattr(self.args, 'replication_mode', None)
+        if (not raw_rep_mode or raw_rep_mode == 'off') and getattr(self.args, 'enable_replication', False):
+            raw_rep_mode = 'conflict'
+        self._replication_mode = raw_rep_mode or 'off'
+        validate_replication_mode(self._replication_mode)
         
         # 模型 hidden_dim（从 model config 自动检测，回退到 args 或默认 4096）
         self._hidden_dim: int = getattr(self.args, 'hidden_dim', None) or 4096
@@ -381,7 +387,10 @@ class GPUWorker:
         if options is not None:
             from .resource_shadow import worker_snapshot
             result['resource_snapshot'] = worker_snapshot(self, options)
-        elif getattr(self, '_resource_routing_mode', 'off') != 'off':
+        elif (
+            getattr(self, '_resource_routing_mode', 'off') != 'off'
+            or getattr(self, '_replication_mode', 'off') != 'off'
+        ):
             from .resource_routing import worker_resource_snapshot
             result['resource_snapshot'] = worker_resource_snapshot(self)
         return result
@@ -592,7 +601,10 @@ class GPUWorker:
             result = await self._change_adapter_memory(
                 self.model_rpc.trigger_threshold_eviction, **kwargs
             )
-        if getattr(self, '_resource_routing_mode', 'off') != 'off' and self.state_reporter:
+        if (
+            getattr(self, '_resource_routing_mode', 'off') != 'off'
+            or getattr(self, '_replication_mode', 'off') != 'off'
+        ) and self.state_reporter:
             await self.state_reporter.report_now()
         return result
 
@@ -890,6 +902,7 @@ class GPUWorker:
         kv_headroom_cells: Optional[int] = None,
         max_protected_replica_cells: Optional[int] = None,
         allow_non_redundant_eviction: bool = True,
+        singleton_min_idle_sec: Optional[float] = None,
     ) -> dict:
         """
         处理预加载 adapter 指令（安全、预算感知的副本预取执行原语）。
@@ -980,6 +993,12 @@ class GPUWorker:
                             req_queue.max_total_tokens * lora_ratio * float(replica_ratio)
                         )
 
+                effective_singleton_min_idle = (
+                    float(singleton_min_idle_sec)
+                    if singleton_min_idle_sec is not None
+                    else float(getattr(self.args, 'preload_singleton_min_idle_sec', 0.0) or 0.0)
+                )
+
                 preload_fn = self.model_rpc.preload_adapter
                 if self._supports_extended_preload(preload_fn):
                     result = await self._change_adapter_memory(
@@ -993,6 +1012,7 @@ class GPUWorker:
                         kv_headroom_cells=effective_kv_headroom,
                         max_protected_replica_cells=effective_max_replica_cells,
                         allow_non_redundant_eviction=bool(allow_non_redundant_eviction),
+                        singleton_min_idle_sec=effective_singleton_min_idle,
                     )
                 else:
                     result = await self._change_adapter_memory(
@@ -1068,6 +1088,7 @@ class GPUWorker:
                     kv_headroom_cells=request.get('kv_headroom_cells'),
                     max_protected_replica_cells=request.get('max_protected_replica_cells'),
                     allow_non_redundant_eviction=request.get('allow_non_redundant_eviction', True),
+                    singleton_min_idle_sec=request.get('singleton_min_idle_sec'),
                 )
                 if request.get('reply_via_response'):
                     await self._send_response({
@@ -1806,7 +1827,10 @@ class GPUWorker:
                     if preparation_error is not None:
                         raise preparation_error
                     self._batch_forecast_prefill_phase = 'ready'
-                    if getattr(self, '_resource_routing_mode', 'off') != 'off' and self.state_reporter:
+                    if (
+                        getattr(self, '_resource_routing_mode', 'off') != 'off'
+                        or getattr(self, '_replication_mode', 'off') != 'off'
+                    ) and self.state_reporter:
                         await self.state_reporter.report_now()
                     await self._cooperative_checkpoint()
 

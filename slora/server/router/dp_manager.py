@@ -36,7 +36,11 @@ from slora.server.router.rwpt import (
     rank_weighted_prompt_tokens,
 )
 from slora.server.router.worker_state_cache import WorkerStateCache
-from slora.server.router.replica_manager import ReplicaManager
+from slora.server.router.replica_manager import (
+    ConflictReplicaController,
+    ReplicaManager,
+    validate_replication_mode,
+)
 from slora.server.router.dispatch_tracker import DispatchTracker
 from slora.server.io_struct import AbortReq, Req, ReqDetokenizationState
 from slora.server.sampling_params import SamplingParams
@@ -177,9 +181,17 @@ class DataParallelRouterManager:
         self.workers_ready = False
         self.ready_port = None  # 用于接收 Worker 就绪信号的端口
         
-        # ReplicaManager（热门 Adapter 主动复制，仅 adapter-aware 模式 + --enable-replication）
-        self.replica_manager: Optional[ReplicaManager] = None
-        self._enable_replication = getattr(args, 'enable_replication', False)
+        # Conflict-driven dynamic LoRA replication controller (Layer 3, default 'off')
+        self.replica_manager: Optional[ConflictReplicaController] = None
+        raw_rep_mode = getattr(args, 'replication_mode', None)
+        if (not raw_rep_mode or raw_rep_mode == 'off') and getattr(args, 'enable_replication', False):
+            raw_rep_mode = 'conflict'
+        self._replication_mode = raw_rep_mode or 'off'
+        validate_replication_mode(
+            self._replication_mode,
+            self.routing_strategy if self._replication_mode != 'off' else None,
+        )
+        self._enable_replication = self._replication_mode != 'off'
         if self._enable_replication and self.routing_strategy == 'adapter-aware':
             self._init_replica_manager()
 
@@ -237,11 +249,12 @@ class DataParallelRouterManager:
             print(f"[DataParallelRouterManager]   Hot adapter threshold: {routing_config.hot_adapter_threshold} req/s")
             print(f"[DataParallelRouterManager]   Load metric: {routing_config.load_metric}")
             print(f"[DataParallelRouterManager]   Resource routing mode: {self._resource_routing_mode}")
+            print(f"[DataParallelRouterManager]   Replication mode: {self._replication_mode}")
         if self.replica_manager:
-            print(f"[DataParallelRouterManager]   Replication: ENABLED")
-            print(f"[DataParallelRouterManager]   Patrol interval: {self.replica_manager.patrol_interval_sec}s")
-            print(f"[DataParallelRouterManager]   Cooldown: {self.replica_manager.cooldown_sec}s")
-            print(f"[DataParallelRouterManager]   Protection: {self.replica_manager.protection_sec}s")
+            print(f"[DataParallelRouterManager]   Replication window: {self.replica_manager.window_s}s")
+            print(f"[DataParallelRouterManager]   Replication cooldown: {self.replica_manager.cooldown_s}s")
+            print(f"[DataParallelRouterManager]   Replication protection: {self.replica_manager.protection_sec}s")
+            print(f"[DataParallelRouterManager]   Replication max_replicas: {self.replica_manager.max_replicas}")
         print(f"[DataParallelRouterManager] ==========================================")
     
     def _detect_gpus(self) -> int:
@@ -373,29 +386,26 @@ class DataParallelRouterManager:
         )
     
     def _init_replica_manager(self) -> None:
-        """
-        初始化 ReplicaManager，注册 send_preload_to_worker 作为预加载回调。
-
-        Requirements: 7.3, 7.4, 9.4
-        """
+        """初始化第 3 层冲突驱动副本控制器（纯内存事件驱动）。"""
         routing_config = self._get_routing_config()
-        self.replica_manager = ReplicaManager(
+        adapter_ranks = getattr(self.router, 'adapter_ranks', {}) or {}
+        self.replica_manager = ConflictReplicaController(
             num_workers=self.num_workers,
-            capacity=routing_config.rwpt_capacity,
+            mode=self._replication_mode,
+            routing_capacity=routing_config.rwpt_capacity,
             w1=routing_config.w1,
             w2=routing_config.w2,
-            patrol_interval_sec=getattr(self.args, 'patrol_interval_sec', 1.0),
-            cooldown_sec=getattr(self.args, 'cooldown_sec', 5.0),
-            protection_sec=getattr(self.args, 'protection_sec', 30.0),
-            congestion_threshold=getattr(self.args, 'replication_congestion_threshold', 1.0),
-            ema_alpha=getattr(self.args, 'ema_alpha', 0.3),
-            max_protected_per_worker=getattr(self.args, 'max_protected_per_worker', 2),
-            preload_callback=self.send_preload_to_worker,
+            max_lora_ratio=getattr(self.args, 'max_lora_ratio', 0.2),
+            lora_ranks=adapter_ranks,
+            cooldown_s=getattr(self.args, 'cooldown_sec', 3.0),
+            protection_sec=getattr(self.args, 'protection_sec', 8.0),
+            max_replica_lora_ratio=getattr(self.args, 'max_replica_lora_ratio', 0.35),
+            kv_headroom_cells=getattr(self.args, 'preload_kv_headroom_cells', 2048),
+            singleton_min_idle_sec=getattr(self.args, 'preload_singleton_min_idle_sec', 4.0),
+            size_penalty_alpha=getattr(self.args, 'replication_size_penalty_alpha', 0.5),
+            max_replicas=getattr(self.args, 'replication_max_replicas', 2),
         )
-        if self.worker_state_cache is not None:
-            for worker_id, state in self.worker_state_cache.get_all().items():
-                self.replica_manager.update_worker_state(worker_id, state)
-        print(f"[DataParallelRouterManager] ReplicaManager initialized")
+        print(f"[DataParallelRouterManager] ConflictReplicaController initialized (mode={self._replication_mode})")
 
     def _load_adapter_ranks(self) -> dict:
         """
@@ -472,7 +482,11 @@ class DataParallelRouterManager:
                 self._dispatch_tracker.pending[worker_id][sequence].batch_request = forecast.request_metadata(request,self.router)
             except Exception:
                 logger.exception('Cannot record pending forecast metadata; normal dispatch is unchanged')
-        elif getattr(self, '_resource_shadow', None) is not None or getattr(self, '_resource_routing', None) is not None:
+        elif (
+            getattr(self, '_resource_shadow', None) is not None
+            or getattr(self, '_resource_routing', None) is not None
+            or getattr(self, 'replica_manager', None) is not None
+        ):
             try:
                 from .batch_forecast import request_metadata
                 self._dispatch_tracker.pending[worker_id][sequence].batch_request = request_metadata(request, rank)
@@ -488,9 +502,6 @@ class DataParallelRouterManager:
         cache = getattr(self, 'worker_state_cache', None)
         if cache is not None:
             cache.update(worker_id, state)
-        replica_manager = getattr(self, 'replica_manager', None)
-        if replica_manager is not None:
-            replica_manager.update_worker_state(worker_id, state)
         return state
 
     def _record_dispatch(self, event, worker_id, sequence):
@@ -1172,6 +1183,30 @@ class DataParallelRouterManager:
                 self._write_routing_debug_record(worker_id, request)
             except Exception:
                 logger.exception('Failed to record routing decision')
+            # Record Layer 3 conflict ledger on the exact pre-dispatch state seen by select_worker.
+            preload_action = None
+            replica_ctl = getattr(self, 'replica_manager', None)
+            if aware and replica_ctl is not None and adapter_dir:
+                try:
+                    prompt_ids = request.get('prompt_ids') or ()
+                    routing_config = self.router.config
+                    rank = self.router.adapter_ranks.get(adapter_dir, routing_config.default_lora_rank)
+                    req_rwpt = rank_weighted_prompt_tokens(
+                        len(prompt_ids), rank, routing_config.profiled_rank_beta
+                    )
+                    last_rr = resource_ctl.last_decision if resource_ctl is not None else None
+                    preload_action = replica_ctl.record_routing_decision(
+                        adapter_dir=adapter_dir,
+                        request_rwpt=req_rwpt,
+                        selected_worker=worker_id,
+                        worker_states=self.router.worker_states,
+                        adapter_to_workers=self.router.adapter_to_workers,
+                        resource_risks=last_rr.get('risks') if last_rr else None,
+                        mem_conflict_targets=last_rr.get('mem_conflict_targets') if last_rr else None,
+                    )
+                except Exception:
+                    logger.exception('Conflict replication evaluation failed; normal dispatch is unchanged')
+                    preload_action = None
             sequence = self._optimistically_update_worker_load(worker_id, request) if aware else None
             message = dict(request, routing_epoch=self._routing_epoch, dispatch_seq=sequence) if aware else request
             try:
@@ -1203,6 +1238,33 @@ class DataParallelRouterManager:
                 continue
             if aware:
                 self._record_dispatch('dispatch_sent', worker_id, sequence)
+                if preload_action is not None:
+                    try:
+                        send_res = await self.send_preload_to_worker(
+                            preload_action['worker_id'],
+                            preload_action['adapter_dir'],
+                            preload_action['protection_sec'],
+                            redundant_adapters=preload_action.get('redundant_adapters'),
+                            max_lora_ratio=preload_action.get('max_lora_ratio'),
+                            kv_headroom_cells=preload_action.get('kv_headroom_cells'),
+                            max_protected_replica_cells=preload_action.get('max_protected_replica_cells'),
+                            allow_non_redundant_eviction=preload_action.get('allow_non_redundant_eviction', True),
+                            singleton_min_idle_sec=preload_action.get('singleton_min_idle_sec'),
+                        )
+                        if not send_res.get('success') and getattr(self, 'replica_manager', None) is not None:
+                            self.replica_manager.notify_preload_result(
+                                preload_action['adapter_dir'],
+                                preload_action['worker_id'],
+                                success=False,
+                            )
+                    except Exception:
+                        logger.exception('Failed to dispatch conflict preload; inference unaffected')
+                        if getattr(self, 'replica_manager', None) is not None:
+                            self.replica_manager.notify_preload_result(
+                                preload_action['adapter_dir'],
+                                preload_action['worker_id'],
+                                success=False,
+                            )
             else:
                 self._record_round_robin_cache_observation(cache_hit)
             self.stats['total_requests'] += 1
@@ -1342,6 +1404,8 @@ class DataParallelRouterManager:
             self.router.reset_stats()
         if getattr(self, '_resource_routing', None) is not None:
             self._resource_routing.reset_stats()
+        if getattr(self, 'replica_manager', None) is not None:
+            self.replica_manager.reset_stats()
 
         print("[DataParallelRouterManager] Per-experiment statistics reset")
 
@@ -1371,6 +1435,7 @@ class DataParallelRouterManager:
         kv_headroom_cells: Optional[int] = None,
         max_protected_replica_cells: Optional[int] = None,
         allow_non_redundant_eviction: bool = True,
+        singleton_min_idle_sec: Optional[float] = None,
     ) -> dict:
         """
         向指定 Worker 发送安全预算感知的预加载 adapter 指令。
@@ -1398,6 +1463,8 @@ class DataParallelRouterManager:
                 message["kv_headroom_cells"] = int(kv_headroom_cells)
             if max_protected_replica_cells is not None:
                 message["max_protected_replica_cells"] = int(max_protected_replica_cells)
+            if singleton_min_idle_sec is not None:
+                message["singleton_min_idle_sec"] = float(singleton_min_idle_sec)
 
             await self.request_senders[worker_id].send_json(message)
             logger.info(
@@ -1517,7 +1584,10 @@ class DataParallelRouterManager:
                     cpu_adapter_cache_requested=os.environ.get('SLORA_CPU_ADAPTER_CACHE') == '1',
                     serving_limits={key: getattr(self.args, key, None) for key in (
                         'batch_max_tokens', 'max_req_input_len', 'max_req_total_len', 'running_max_req_size')},
-                    replication_enabled=getattr(self.args, 'enable_replication', False),
+                    replication_enabled=getattr(self, '_enable_replication', False),
+                    replication_mode=getattr(self, '_replication_mode', 'off'),
+                    replication=(self.replica_manager.get_stats()
+                        if getattr(self, 'replica_manager', None) is not None else None),
                     routing_shadow_settings=(self._routing_shadow.settings
                         if getattr(self, '_routing_shadow', None) is not None else None),
                     batch_forecast_settings=(self._batch_forecast.settings
@@ -1530,6 +1600,7 @@ class DataParallelRouterManager:
                                  load_metric=config.load_metric, profiled_rank_beta=config.profiled_rank_beta,
                                  routing_capacity=config.routing_capacity,
                                  resource_routing_mode=getattr(self, '_resource_routing_mode', 'off'),
+                                 replication_mode=getattr(self, '_replication_mode', 'off'),
                                  capacity=(config.rwpt_capacity
                                            if config.load_metric in ('rwpt', 'rwpt_active')
                                            else float(config.batch_max_tokens))),
@@ -1601,9 +1672,12 @@ class DataParallelRouterManager:
                     'w3': routing_config.w3,
                     'load_metric': routing_config.load_metric,
                     'resource_routing_mode': getattr(self, '_resource_routing_mode', 'off'),
+                    'replication_mode': getattr(self, '_replication_mode', 'off'),
                 }
             if getattr(self, '_resource_routing', None) is not None:
                 stats_data['resource_routing'] = self._resource_routing.get_stats()
+            if getattr(self, 'replica_manager', None) is not None:
+                stats_data['replication'] = self.replica_manager.get_stats()
 
             performance_run_id = os.environ.get('SLORA_PERFORMANCE_RUN_ID')
             if performance_run_id:
@@ -1670,11 +1744,11 @@ class DataParallelRouterManager:
             self._last_config_update_id = update_id
             print(f"[DataParallelRouterManager] Routing config updated: {result}")
             
-            # 同步更新 ReplicaManager 的 w1/w2 日志状态；复制触发阈值不跟随 w2 变化
+            # 同步更新冲突副本控制器的 w1/w2
             if self.replica_manager and ('w1' in update or 'w2' in update):
                 new_w1 = result.get('w1', self.replica_manager.w1)
                 new_w2 = result.get('w2', self.replica_manager.w2)
-                self.replica_manager.update_config(new_w1, new_w2)
+                self.replica_manager.update_config(w1=new_w1, w2=new_w2)
             
             # 如果执行了 reset_stats，立即刷新 stats 文件，
             # 避免 runner 读到 reset 前的旧快照（竞态修复）
@@ -1887,12 +1961,10 @@ class DataParallelRouterManager:
             state_receiver_task = asyncio.create_task(self._process_worker_states())
             print(f"[DataParallelRouterManager] Worker state receiver task started")
         
-        # 启动 ReplicaManager 巡检线程（仅启用副本机制时）
-        patrol_task = None
+        # ConflictReplicaController 为事件驱动，无需后台巡检线程
         if self.replica_manager:
-            patrol_task = asyncio.create_task(self.replica_manager._start_patrol_loop())
-            print(f"[DataParallelRouterManager] ReplicaManager patrol loop started "
-                  f"(interval={self.replica_manager.patrol_interval_sec}s)")
+            print(f"[DataParallelRouterManager] ConflictReplicaController active "
+                  f"(mode={self._replication_mode}, window={self.replica_manager.window_s}s)")
         
         while True:
             try:
@@ -2115,10 +2187,6 @@ class DataParallelRouterManager:
                 # 更新状态缓存
                 elif self.worker_state_cache:
                     self.worker_state_cache.update(worker_id, state)
-                
-                # 同步更新 ReplicaManager（热门 Adapter 主动复制）
-                if not isinstance(self.router, AdapterAwareRouter) and self.replica_manager:
-                    self.replica_manager.update_worker_state(worker_id, state)
                 
                 state_report_count += 1
                 

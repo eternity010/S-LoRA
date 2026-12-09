@@ -512,6 +512,7 @@ async def test_dp_manager_send_preload_auto_attaches_redundant_hints():
         max_lora_ratio=0.2,
         kv_headroom_cells=2048,
         max_protected_replica_cells=1024,
+        singleton_min_idle_sec=4.0,
     )
     assert res["success"] is True
     assert len(sent) == 1
@@ -524,4 +525,70 @@ async def test_dp_manager_send_preload_auto_attaches_redundant_hints():
         "max_lora_ratio": 0.2,
         "kv_headroom_cells": 2048,
         "max_protected_replica_cells": 1024,
+        "singleton_min_idle_sec": 4.0,
     }
+
+
+def test_preload_singleton_min_idle_shield_protects_warm_singletons_but_allows_cold_and_redundant():
+    now = time.time()
+    ia, _ = make_fake_infer_adapter(
+        tot_size=15000,
+        live_kv_cells=2000,
+        initial_adapters=[
+            ("warm_singleton", 128),
+            ("cold_singleton", 128),
+            ("keep1", 128),
+            ("keep2", 128),
+            ("keep3", 128),
+        ],
+        scores={
+            "warm_singleton": 0.01,  # lowest score, but accessed 1s ago -> must be shielded!
+            "cold_singleton": 0.50,  # accessed 10s ago -> cold enough to evict!
+            "keep1": 0.90,
+            "keep2": 0.91,
+            "keep3": 0.92,
+        },
+    )
+    ia.last_access_time["warm_singleton"] = now - 1.0
+    ia.last_access_time["cold_singleton"] = now - 10.0
+    for k in ("keep1", "keep2", "keep3"):
+        ia.last_access_time[k] = now - 0.5
+
+    # 2560 + 512 = 3072 > 3000 -> must evict cold_singleton instead of lower-score warm_singleton
+    res = ia.preload_adapter(
+        SimpleNamespace(lora_dir="hot1", r=128),
+        preserve_sec=8.0,
+        max_lora_ratio=0.2,
+        singleton_min_idle_sec=4.0,
+    )
+    assert res["success"] is True
+    assert res["evicted_adapters"] == ["cold_singleton"]
+    assert "warm_singleton" in ia.idx_map
+
+    # Now ALL remaining singletons are warm (< 4s) and hot1 is protected -> must abort atomically!
+    res_abort = ia.preload_adapter(
+        SimpleNamespace(lora_dir="hot2", r=128),
+        preserve_sec=8.0,
+        max_lora_ratio=0.2,
+        singleton_min_idle_sec=4.0,
+    )
+    assert res_abort["success"] is False
+    assert res_abort["skipped"] is True
+    assert res_abort["reason"] == "insufficient_evictable_lora_cells"
+    assert res_abort["evicted_adapters"] == []
+    assert "warm_singleton" in ia.idx_map
+
+    # If warm_singleton is marked redundant (exists on another GPU), Tier 1 evicts it immediately
+    # without being blocked by the singleton idle shield!
+    res_dup = ia.preload_adapter(
+        SimpleNamespace(lora_dir="hot2", r=128),
+        preserve_sec=8.0,
+        redundant_adapters={"warm_singleton"},
+        max_lora_ratio=0.2,
+        singleton_min_idle_sec=4.0,
+    )
+    assert res_dup["success"] is True
+    assert res_dup["evicted_adapters"] == ["warm_singleton"]
+    assert res_dup["evicted_redundant_count"] == 1
+    assert "hot2" in ia.idx_map
+

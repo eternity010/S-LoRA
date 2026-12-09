@@ -132,9 +132,11 @@ def check_snapshot(stats, config, plan, run_id, barrier_wall, *, expected_count,
     aliases = expected_adapters(config, plan)
     require(snapshot.get('registered_adapters_sha256') == json_digest(aliases)
             and snapshot.get('registered_adapter_count') == len(aliases), 'Server adapter mapping differs')
+    expected_repl_enabled = config.replication_mode != 'off'
     require(snapshot.get('num_token') == config.num_token
             and snapshot.get('max_lora_ratio') == config.max_lora_ratio
-            and snapshot.get('replication_enabled') is False, 'Server memory/replication config differs')
+            and snapshot.get('replication_enabled') is expected_repl_enabled,
+            'Server memory/replication config differs')
     routing = snapshot.get('routing', {})
     require(routing.get('profiled_rank_beta') == config.profiled_rank_beta
             and routing.get('load_metric') == config.load_metric, 'Server beta/load metric differs')
@@ -159,6 +161,11 @@ def check_snapshot(stats, config, plan, run_id, barrier_wall, *, expected_count,
                 'Server resource routing mode differs')
     else:
         require(config.resource_routing_mode == 'off', 'Server omitted configured resource routing mode')
+    if 'replication_mode' in routing:
+        require(routing['replication_mode'] == config.replication_mode,
+                'Server replication mode differs')
+    else:
+        require(config.replication_mode == 'off', 'Server omitted configured replication mode')
     timestamp = stats.get('timestamp')
     if (not finite(timestamp) or timestamp < barrier_wall or not 0 <= time.time() - timestamp <= max_age):
         raise SnapshotPending('Stats receipt is not fresh enough')
@@ -338,6 +345,8 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
     diagnostic = shadow is not None or batch_diagnostics is not None or resource_shadow is not None
     if config.resource_routing_mode != 'off':
         require(not diagnostic, 'Production resource_routing_mode cannot be combined with diagnostic shadow probes')
+    if config.replication_mode != 'off':
+        require(not diagnostic, 'Production replication_mode cannot be combined with diagnostic shadow probes')
     if batch_diagnostics is not None:
         from slora.server.router.prefill_diagnostics import PROTOCOL as BATCH_PROTOCOL
         require(shadow is None and w2_values is None, 'Batch diagnostics cannot be combined with shadow/w2 sweeps')
@@ -610,6 +619,11 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                 require(type(rr_stats) is dict and rr_stats.get('mode') == config.resource_routing_mode,
                         'Missing/invalid server resource_routing receipt')
                 current_summary['resource_routing'] = rr_stats
+            if config.replication_mode != 'off':
+                rep_stats = after['performance_snapshot'].get('replication')
+                require(type(rep_stats) is dict and rep_stats.get('mode') == config.replication_mode,
+                        'Missing/invalid server replication receipt')
+                current_summary['replication'] = rep_stats
             if plan.get('startup', {}).get('cpu_adapter_cache', False):
                 current_summary['adapter_startup'] = {key:value['adapter_startup']
                     for key,value in after['performance_snapshot']['workers'].items()}

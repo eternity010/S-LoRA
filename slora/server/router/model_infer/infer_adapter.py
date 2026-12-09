@@ -901,6 +901,7 @@ class InferAdapter:
         kv_headroom_cells: int = 0,
         max_protected_replica_cells: int = None,
         allow_non_redundant_eviction: bool = True,
+        singleton_min_idle_sec: float = 0.0,
     ) -> dict:
         """
         安全、预算感知的单 adapter 预取原语。
@@ -909,14 +910,17 @@ class InferAdapter:
         1. 幂等：目标 adapter 已常驻时仅续期保护，不重复拷贝也不触发淘汰；
         2. 统一池峰值 KV 护栏：绝不挤占活跃批次未来峰值 KV 与安全余量；
         3. LoRA 配额守卫：遵守 max_lora_ratio 与可选的受保护副本子配额上限；
-        4. 集群冗余优先的按需精确淘汰：优先淘汰跨卡冗余副本，仅释放刚好满足
-           4 * rank 所需的最小空间；若可淘汰空间不足则原子放弃，绝不破坏现场。
+        4. 集群冗余优先 + 冷孤本护盾的按需精确淘汰：优先淘汰跨卡冗余副本，其次仅淘汰
+           已闲置 >= singleton_min_idle_sec 的冷门单副本，释放刚好满足 4 * rank 所需的
+           最小空间；若可淘汰空间不足则原子放弃，绝不破坏现场。
         """
         adapter_dir = adapter.lora_dir
         adapter_cells = int(adapter.r * 4)
         active_peak_kv_cells = max(0, int(active_peak_kv_cells or 0))
         kv_headroom_cells = max(0, int(kv_headroom_cells or 0))
-        self._prune_expired_protections()
+        singleton_min_idle_sec = max(0.0, float(singleton_min_idle_sec or 0.0))
+        now = time.time()
+        self._prune_expired_protections(now)
 
         usage = self.get_lora_memory_usage(max_lora_ratio=max_lora_ratio)
         total_cells = usage['total_cells']
@@ -1022,7 +1026,7 @@ class InferAdapter:
         evicted_cells = 0
         evicted_redundant_count = 0
 
-        # 6. 若需要腾出空间：跨卡冗余优先，其次低分闲置孤本，精确凑够即止（原子回退）
+        # 6. 若需要腾出空间：跨卡冗余优先，其次满足冷度护盾的低分闲置孤本，精确凑够即止（原子回退）
         if cells_to_free > 0:
             redundant_set = set(redundant_adapters or ())
             scored_adapters = self.get_adapters_by_score(ascending=True)
@@ -1033,7 +1037,13 @@ class InferAdapter:
             tier2_singleton = (
                 [
                     (d, score) for d, score in scored_adapters
-                    if d not in protected and d not in redundant_set and adapter_cells_by_dir.get(d, 0) > 0
+                    if d not in protected
+                    and d not in redundant_set
+                    and adapter_cells_by_dir.get(d, 0) > 0
+                    and (
+                        singleton_min_idle_sec <= 0.0
+                        or (now - float(self.last_access_time.get(d, 0.0))) >= singleton_min_idle_sec
+                    )
                 ]
                 if allow_non_redundant_eviction
                 else []

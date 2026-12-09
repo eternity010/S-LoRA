@@ -248,6 +248,7 @@ class ResourceRoutingController:
         self.switch_transitions = Counter()
         self.switch_reasons = Counter()
         self._last_cache_break_at = {}
+        self.last_decision = None
 
     def get_stats(self):
         return dict(
@@ -279,6 +280,13 @@ class ResourceRoutingController:
     def refine_worker(self, request, baseline, ranked_candidates, router, tracker):
         """Select a lower-risk Worker from ranked_candidates, falling back to baseline on any uncertainty."""
         self.evaluations += 1
+        self.last_decision = dict(
+            baseline=baseline,
+            selected=baseline,
+            reason=None,
+            risks=None,
+            mem_conflict_targets=[],
+        )
         if not ranked_candidates or not any(
                 router.worker_states[wid].queue_length < router.config.max_queue_length
                 for wid in ranked_candidates):
@@ -312,9 +320,11 @@ class ResourceRoutingController:
             for reason in unknowns:
                 self.unknown_reason_counts[reason] += 1
             self.fallback_counts['unknown_resource_state'] += 1
+            self.last_decision['risks'] = risks
             return baseline
 
         self.comparable_decisions += 1
+        self.last_decision['risks'] = risks
         min_level = min(risks[wid]['level'] for wid in ranked_candidates)
         base_risk = risks[baseline]
 
@@ -373,6 +383,7 @@ class ResourceRoutingController:
                 reason = 'same_cache_tight_deficit'
 
         # 2. Emergency cache-breaking spillover (1->0): only on severe stall + target keep-cache headroom + cooldown.
+        mem_conflict_targets = []
         if selected == baseline and base_has and base_risk['level'] == 2:
             cold_lower = [wid for wid in ranked_candidates if not has_map[wid] and risks[wid]['level'] == 0]
             if cold_lower:
@@ -388,6 +399,11 @@ class ResourceRoutingController:
                     self._last_cache_break_at[selected] = captured_at
                 else:
                     self.blocked_cache_breaks += 1
+                    mem_conflict_targets = list(cold_lower)
+
+        self.last_decision['selected'] = selected
+        self.last_decision['reason'] = reason
+        self.last_decision['mem_conflict_targets'] = mem_conflict_targets
 
         if min_level == 2 and selected == baseline:
             self.fallback_counts['all_budgets_tight'] += 1

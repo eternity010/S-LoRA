@@ -69,17 +69,30 @@ if __name__ == "__main__":
                         choices=["off", "guard", "tiered"],
                         help="Unified memory-pool admission-risk routing mode: 'off' (default), 'guard', or 'tiered'")
     
-    # 热门 Adapter 主动复制相关参数
+    # 第 3 层：冲突驱动 LoRA 动态多副本参数
+    parser.add_argument("--replication-mode", type=str, default="off",
+                        choices=["off", "conflict"],
+                        help="Dynamic LoRA replication mode: 'off' (default) or 'conflict'")
     parser.add_argument("--enable-replication", action="store_true",
-                        help="启用热门 Adapter 主动复制机制 (默认: 禁用)")
-    parser.add_argument("--cooldown-sec", type=float, default=5.0,
-                        help="同一 adapter 两次复制的最小间隔秒数 (默认: 5.0)")
+                        help="向后兼容开关：等价于 --replication-mode conflict (默认: 禁用)")
+    parser.add_argument("--cooldown-sec", type=float, default=3.0,
+                        help="同一 (adapter, target_gpu) 两次复制的最小间隔秒数 (默认: 3.0)")
     parser.add_argument("--patrol-interval-sec", type=float, default=1.0,
-                        help="ReplicaManager 巡检周期秒数 (默认: 1.0)")
-    parser.add_argument("--protection-sec", type=float, default=30.0,
-                        help="新副本的淘汰保护时长秒数 (默认: 30.0)")
+                        help="保留兼容参数（事件驱动模式下无需巡检）")
+    parser.add_argument("--protection-sec", type=float, default=8.0,
+                        help="新副本的淘汰保护时长秒数 (默认: 8.0)")
     parser.add_argument("--replication-congestion-threshold", type=float, default=1.0,
-                        help="主动复制触发阈值，单位为归一化 RWPT batch 数 (默认: 1.0)")
+                        help="保留兼容参数")
+    parser.add_argument("--max-replica-lora-ratio", type=float, default=0.35,
+                        help="受保护副本最多借用单卡 LoRA 配额的比例 (默认: 0.35)")
+    parser.add_argument("--preload-kv-headroom-cells", type=int, default=2048,
+                        help="预取后目标卡至少保留的峰值 KV 余量 cells (默认: 2048)")
+    parser.add_argument("--preload-singleton-min-idle-sec", type=float, default=4.0,
+                        help="冷孤本护盾时长秒数 (默认: 4.0)")
+    parser.add_argument("--replication-size-penalty-alpha", type=float, default=0.5,
+                        help="候选排序的显存体积亚线性惩罚指数 (默认: 0.5)")
+    parser.add_argument("--replication-max-replicas", type=int, default=2,
+                        help="单个 adapter 允许的最大副本数上限 (默认: 2)")
     
     # 阈值淘汰相关参数
     parser.add_argument("--evict-interval-threshold", type=float, default=0.85,
@@ -184,13 +197,19 @@ if __name__ == "__main__":
         if args.resource_routing_mode != "off":
             cmd += f" --resource-routing-mode {args.resource_routing_mode}"
 
-        # 添加热门 Adapter 主动复制参数
-        if args.enable_replication:
-            cmd += " --enable-replication"
+        # 添加第 3 层冲突驱动 LoRA 动态多副本参数
+        effective_rep_mode = args.replication_mode
+        if effective_rep_mode == "off" and args.enable_replication:
+            effective_rep_mode = "conflict"
+        if effective_rep_mode != "off":
+            cmd += f" --replication-mode {effective_rep_mode}"
             cmd += f" --cooldown-sec {args.cooldown_sec}"
-            cmd += f" --patrol-interval-sec {args.patrol_interval_sec}"
             cmd += f" --protection-sec {args.protection_sec}"
-            cmd += f" --replication-congestion-threshold {args.replication_congestion_threshold}"
+            cmd += f" --max-replica-lora-ratio {args.max_replica_lora_ratio}"
+            cmd += f" --preload-kv-headroom-cells {args.preload_kv_headroom_cells}"
+            cmd += f" --preload-singleton-min-idle-sec {args.preload_singleton_min_idle_sec}"
+            cmd += f" --replication-size-penalty-alpha {args.replication_size_penalty_alpha}"
+            cmd += f" --replication-max-replicas {args.replication_max_replicas}"
 
         # 添加阈值淘汰参数
         cmd += f" --evict-interval-threshold {args.evict_interval_threshold}"

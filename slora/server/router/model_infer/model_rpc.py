@@ -513,6 +513,7 @@ class ModelRpcServer(rpyc.Service):
         kv_headroom_cells=0,
         max_protected_replica_cells=None,
         allow_non_redundant_eviction=True,
+        singleton_min_idle_sec=0.0,
     ):
         """
         预加载 adapter 到显存（安全预算感知的副本预取原语）
@@ -552,6 +553,7 @@ class ModelRpcServer(rpyc.Service):
                     kv_headroom_cells=kv_headroom_cells,
                     max_protected_replica_cells=max_protected_replica_cells,
                     allow_non_redundant_eviction=allow_non_redundant_eviction,
+                    singleton_min_idle_sec=singleton_min_idle_sec,
                 )
 
             self.infer_adapter.load_adapters(
@@ -751,6 +753,7 @@ class ModelRpcClient:
         kv_headroom_cells=0,
         max_protected_replica_cells=None,
         allow_non_redundant_eviction=True,
+        singleton_min_idle_sec=0.0,
     ):
         """
         预加载 adapter 到显存（安全预算感知的副本预取原语）
@@ -765,6 +768,7 @@ class ModelRpcClient:
             kv_headroom_cells: 预取后需保留给后续请求的额外 KV 安全余量
             max_protected_replica_cells: 可选的受保护副本子配额上限（cells）
             allow_non_redundant_eviction: 无冗余副本可踢时是否允许淘汰低分闲置单副本
+            singleton_min_idle_sec: 冷孤本护盾时长（秒），仅允许淘汰闲置 >= 该时长的单副本
 
         Returns:
             结构化结果字典（success, skipped, reason, error, load_time_ms, evicted_* 等）
@@ -779,6 +783,7 @@ class ModelRpcClient:
             kv_headroom_cells=kv_headroom_cells,
             max_protected_replica_cells=max_protected_replica_cells,
             allow_non_redundant_eviction=allow_non_redundant_eviction,
+            singleton_min_idle_sec=singleton_min_idle_sec,
         )
         if self.use_rpc:
             return await ans

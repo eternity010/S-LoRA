@@ -47,6 +47,7 @@ class ExperimentConfig:
     load_metric: str = "rwpt"  # queue_length | token_count[_active] | rwpt[_active]
     profiled_rank_beta: float = 0.00845  # Offline-profiled rank-cost coefficient
     resource_routing_mode: str = "off"  # off | guard | tiered
+    replication_mode: str = "off"  # off | conflict
     
     # Hot adapter replication
     enable_replication: bool = False  # 是否启用主动复制
@@ -92,19 +93,23 @@ class ExperimentConfig:
                 self.allow_shared_gpu or self.num_workers != 2
                 or self.routing_strategy != 'adapter-aware' or self.load_metric != 'rwpt_active'
                 or self.enable_replication or self.resource_routing_mode != 'off'
+                or self.replication_mode != 'off'
                 or (self.routing_w1, self.routing_w2, self.routing_w3) != (1.0, 0.4, 0.0)):
             raise ValueError('beta-comparison requires two exclusive GPUs, rwpt_active, w1/w2/w3=1/0.4/0 and no replication')
         if self.workload_type == 'cache-validation' and (
                 self.num_workers != 1 or self.routing_strategy != 'adapter-aware'
-                or self.enable_replication or self.resource_routing_mode != 'off'):
+                or self.enable_replication or self.resource_routing_mode != 'off'
+                or self.replication_mode != 'off'):
             raise ValueError('cache-validation requires one adapter-aware worker without replication')
         if self.workload_type == 'inference-smoke' and (
                 self.num_workers != 1 or self.routing_strategy != 'adapter-aware'
-                or self.enable_replication or self.resource_routing_mode != 'off'):
+                or self.enable_replication or self.resource_routing_mode != 'off'
+                or self.replication_mode != 'off'):
             raise ValueError('inference-smoke requires one adapter-aware worker without replication')
         if self.workload_type == 'inference-multi-smoke' and (
                 self.num_workers < 2 or self.routing_strategy != 'adapter-aware'
-                or self.enable_replication or self.resource_routing_mode != 'off'):
+                or self.enable_replication or self.resource_routing_mode != 'off'
+                or self.replication_mode != 'off'):
             raise ValueError('inference-multi-smoke requires at least two adapter-aware workers without replication')
         gpu_ids = self.gpu_ids.split(',')
         if (len(gpu_ids) != self.num_workers or len(set(gpu_ids)) != len(gpu_ids)
@@ -129,6 +134,10 @@ class ExperimentConfig:
             raise ValueError(f"Invalid resource_routing_mode: {self.resource_routing_mode}")
         if self.resource_routing_mode != "off" and self.routing_strategy != "adapter-aware":
             raise ValueError("resource_routing_mode requires routing_strategy='adapter-aware'")
+        if self.replication_mode not in ("off", "conflict"):
+            raise ValueError(f"Invalid replication_mode: {self.replication_mode}")
+        if self.replication_mode != "off" and self.routing_strategy != "adapter-aware":
+            raise ValueError("replication_mode requires routing_strategy='adapter-aware'")
 
         if not math.isfinite(self.profiled_rank_beta) or self.profiled_rank_beta < 0:
             raise ValueError(
@@ -169,8 +178,10 @@ class ExperimentConfig:
 
         if self.resource_routing_mode != "off":
             args.extend(["--resource-routing-mode", self.resource_routing_mode])
-        
-        if self.enable_replication:
+
+        if self.replication_mode != "off":
+            args.extend(["--replication-mode", self.replication_mode])
+        elif self.enable_replication:
             args.append("--enable-replication")
             args.extend(["--cooldown-sec", str(self.cooldown_sec)])
             args.extend(["--patrol-interval-sec", str(self.patrol_interval_sec)])

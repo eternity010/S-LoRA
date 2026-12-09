@@ -183,6 +183,7 @@ class ExperimentRunner:
             + ('_shared_gpu' if config.allow_shared_gpu else '')
             + ('_beta_comparison' if config.workload_type == 'beta-comparison' else '')
             + (f'_res_{config.resource_routing_mode}' if config.resource_routing_mode != 'off' else '')
+            + (f'_rep_{config.replication_mode}' if config.replication_mode != 'off' else '')
         )
     
     @staticmethod
@@ -205,6 +206,7 @@ class ExperimentRunner:
             f"_gpus{config.gpu_ids}_workers{config.num_workers}_tokens{config.num_token}"
             + ('_shared_gpu' if config.allow_shared_gpu else '')
             + (f'_res_{config.resource_routing_mode}' if config.resource_routing_mode != 'off' else '')
+            + (f'_rep_{config.replication_mode}' if config.replication_mode != 'off' else '')
         )
 
     @staticmethod
