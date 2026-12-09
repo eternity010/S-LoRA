@@ -1345,33 +1345,65 @@ class DataParallelRouterManager:
 
         print("[DataParallelRouterManager] Per-experiment statistics reset")
 
-    async def send_preload_to_worker(self, worker_id: int, adapter_dir: str, protection_sec: float = 30.0) -> dict:
+    def get_redundant_adapters_for_worker(self, worker_id: int) -> list:
         """
-        向指定 Worker 发送预加载 adapter 指令
+        基于 Router 的全集群缓存索引，返回目标 Worker 上同时也在其他 Worker
+        驻留的冗余 adapter 列表（用于预取腾挪时零覆盖损失优先淘汰）。
+        """
+        router = getattr(self, 'router', None)
+        adapter_to_workers = getattr(router, 'adapter_to_workers', None) if router is not None else None
+        if not adapter_to_workers:
+            return []
+        return sorted(
+            adapter_dir
+            for adapter_dir, workers in adapter_to_workers.items()
+            if worker_id in workers and len(workers) >= 2
+        )
 
-        通过 ZMQ PUSH socket 发送 preload_adapter 消息，Worker 端在消息循环中处理。
+    async def send_preload_to_worker(
+        self,
+        worker_id: int,
+        adapter_dir: str,
+        protection_sec: float = 30.0,
+        *,
+        redundant_adapters: Optional[list] = None,
+        max_lora_ratio: Optional[float] = None,
+        kv_headroom_cells: Optional[int] = None,
+        max_protected_replica_cells: Optional[int] = None,
+        allow_non_redundant_eviction: bool = True,
+    ) -> dict:
+        """
+        向指定 Worker 发送安全预算感知的预加载 adapter 指令。
 
-        Args:
-            worker_id: 目标 Worker ID
-            adapter_dir: adapter 目录路径
-            protection_sec: 淘汰保护时长（秒），默认 30
-
-        Returns:
-            {success: bool, error: str|None}
-
-        Requirements: 2.6
+        通过 ZMQ PUSH socket 发送 preload_adapter 消息，Worker 端后台异步调度并在
+        _adapter_memory_lock 下执行峰值 KV 校验与跨卡冗余优先的精准淘汰。
         """
         try:
             if worker_id < 0 or worker_id >= self.num_workers:
                 return {"success": False, "error": f"Invalid worker_id: {worker_id}"}
 
+            if redundant_adapters is None:
+                redundant_adapters = self.get_redundant_adapters_for_worker(worker_id)
+
             message = {
                 "type": "preload_adapter",
                 "adapter_dir": adapter_dir,
                 "protection_sec": protection_sec,
+                "redundant_adapters": list(redundant_adapters),
+                "allow_non_redundant_eviction": bool(allow_non_redundant_eviction),
             }
+            if max_lora_ratio is not None:
+                message["max_lora_ratio"] = float(max_lora_ratio)
+            if kv_headroom_cells is not None:
+                message["kv_headroom_cells"] = int(kv_headroom_cells)
+            if max_protected_replica_cells is not None:
+                message["max_protected_replica_cells"] = int(max_protected_replica_cells)
+
             await self.request_senders[worker_id].send_json(message)
-            logger.info(f"Sent preload_adapter to Worker {worker_id}: {adapter_dir}")
+            logger.info(
+                f"Sent preload_adapter to Worker {worker_id}: {adapter_dir} "
+                f"(redundant_hints={len(message['redundant_adapters'])})"
+            )
             return {"success": True, "error": None}
 
         except Exception as e:

@@ -123,7 +123,12 @@ class InferAdapter:
 
         Requirements: 2.4, 8.1
         """
-        self.protected_replicas[adapter_dir] = time.time() + duration_sec
+        if duration_sec is None or duration_sec <= 0:
+            return
+        new_expiry = time.time() + float(duration_sec)
+        existing = self.protected_replicas.get(adapter_dir, 0.0)
+        if new_expiry > existing:
+            self.protected_replicas[adapter_dir] = new_expiry
 
     def remove_protection(self, adapter_dir: str) -> None:
         """手动移除副本保护"""
@@ -877,6 +882,230 @@ class InferAdapter:
         # print(f"current adapters on batch (loaded {len(new_adapters)})",
         #       len(self.adapter_dirs), self.adapter_dirs)
         # print(self.mem_manager.can_use_mem_size_suffix // 4 / 32)
+
+    def _prune_expired_protections(self, now: float = None) -> None:
+        now = time.time() if now is None else now
+        expired = [k for k, v in self.protected_replicas.items() if now >= v]
+        for k in expired:
+            del self.protected_replicas[k]
+
+    def preload_adapter(
+        self,
+        adapter,
+        preserve_sec: float = 30.0,
+        active_batch_adapters=None,
+        waiting_adapters=None,
+        redundant_adapters=None,
+        max_lora_ratio: float = None,
+        active_peak_kv_cells: int = 0,
+        kv_headroom_cells: int = 0,
+        max_protected_replica_cells: int = None,
+        allow_non_redundant_eviction: bool = True,
+    ) -> dict:
+        """
+        安全、预算感知的单 adapter 预取原语。
+
+        保证：
+        1. 幂等：目标 adapter 已常驻时仅续期保护，不重复拷贝也不触发淘汰；
+        2. 统一池峰值 KV 护栏：绝不挤占活跃批次未来峰值 KV 与安全余量；
+        3. LoRA 配额守卫：遵守 max_lora_ratio 与可选的受保护副本子配额上限；
+        4. 集群冗余优先的按需精确淘汰：优先淘汰跨卡冗余副本，仅释放刚好满足
+           4 * rank 所需的最小空间；若可淘汰空间不足则原子放弃，绝不破坏现场。
+        """
+        adapter_dir = adapter.lora_dir
+        adapter_cells = int(adapter.r * 4)
+        active_peak_kv_cells = max(0, int(active_peak_kv_cells or 0))
+        kv_headroom_cells = max(0, int(kv_headroom_cells or 0))
+        self._prune_expired_protections()
+
+        usage = self.get_lora_memory_usage(max_lora_ratio=max_lora_ratio)
+        total_cells = usage['total_cells']
+        available_cells = usage['available_cells']
+        current_lora_cells = usage['lora_used_cells']
+        adapter_cells_by_dir = usage['adapter_cells_by_dir']
+
+        def _make_result(
+            *,
+            success: bool,
+            skipped: bool = False,
+            reason: str = None,
+            error: str = None,
+            already_resident: bool = False,
+            evicted_adapters=None,
+            evicted_cells: int = 0,
+            evicted_redundant_count: int = 0,
+            load_time_ms: float = 0.0,
+            post_lora_cells: int = current_lora_cells,
+            cells_needed: int = 0,
+            evictable_cells: int = 0,
+        ) -> dict:
+            return {
+                "success": success,
+                "skipped": skipped,
+                "reason": reason,
+                "error": error,
+                "already_resident": already_resident,
+                "adapter_dir": adapter_dir,
+                "adapter_cells": adapter_cells,
+                "evicted_adapters": list(evicted_adapters or []),
+                "evicted_cells": int(evicted_cells),
+                "evicted_redundant_count": int(evicted_redundant_count),
+                "load_time_ms": float(load_time_ms),
+                "peak_kv_cells": active_peak_kv_cells,
+                "kv_headroom_cells": kv_headroom_cells,
+                "post_lora_cells": int(post_lora_cells),
+                "total_cells": int(total_cells),
+                "cells_needed": int(cells_needed),
+                "evictable_cells": int(evictable_cells),
+            }
+
+        # 1. 幂等：已常驻则仅续期保护，不加载、不淘汰
+        if adapter_dir in self.idx_map:
+            if preserve_sec and preserve_sec > 0:
+                self.add_protection(adapter_dir, preserve_sec)
+            return _make_result(success=True, already_resident=True)
+
+        # 2. 计算统一池与 LoRA 配额允许的 LoRA 总占用上限
+        live_kv_cells = max(0, total_cells - available_cells - current_lora_cells)
+        required_kv_cells = max(live_kv_cells, active_peak_kv_cells) + kv_headroom_cells
+        kv_allowed_lora_cells = total_cells - required_kv_cells
+        if max_lora_ratio is not None and 0 < max_lora_ratio <= 1.0:
+            ratio_allowed_lora_cells = int(total_cells * max_lora_ratio)
+            allowed_lora_cells = min(kv_allowed_lora_cells, ratio_allowed_lora_cells)
+        else:
+            allowed_lora_cells = kv_allowed_lora_cells
+
+        if allowed_lora_cells < adapter_cells:
+            reason = (
+                "insufficient_kv_headroom"
+                if kv_allowed_lora_cells < adapter_cells
+                else "exceeds_lora_budget"
+            )
+            return _make_result(
+                success=False,
+                skipped=True,
+                reason=reason,
+                cells_needed=adapter_cells,
+            )
+
+        # 3. 可选的受保护副本子配额上限检查
+        if max_protected_replica_cells is not None and preserve_sec and preserve_sec > 0:
+            current_protected_cells = sum(
+                adapter_cells_by_dir.get(d, 0) for d in self.protected_replicas
+            )
+            if current_protected_cells + adapter_cells > int(max_protected_replica_cells):
+                return _make_result(
+                    success=False,
+                    skipped=True,
+                    reason="replica_budget_full",
+                    cells_needed=adapter_cells,
+                )
+
+        # 4. 计算精确需腾出的 cells（同时满足配额上限与底层分配器可用空间）
+        cells_to_free_for_budget = max(0, current_lora_cells + adapter_cells - allowed_lora_cells)
+        cells_to_free_for_alloc = max(0, adapter_cells - available_cells)
+        cells_to_free = max(cells_to_free_for_budget, cells_to_free_for_alloc)
+
+        # 5. 构建硬保护集合（活跃批次 + 排队队列 + 未过期保护副本 + 正在预取 + 目标自身）
+        protected = {adapter_dir}
+        if active_batch_adapters:
+            protected.update(active_batch_adapters)
+        if waiting_adapters:
+            protected.update(waiting_adapters)
+        protected.update(self.protected_replicas.keys())
+        protected.update(d for d, cnt in self.current_request_count.items() if cnt > 0)
+        for d in self.adapter_dirs:
+            if d in self.prefetch_tag and self.prefetch_tag[d] == self.cur_tag:
+                protected.add(d)
+
+        evicted_adapters = []
+        evicted_cells = 0
+        evicted_redundant_count = 0
+
+        # 6. 若需要腾出空间：跨卡冗余优先，其次低分闲置孤本，精确凑够即止（原子回退）
+        if cells_to_free > 0:
+            redundant_set = set(redundant_adapters or ())
+            scored_adapters = self.get_adapters_by_score(ascending=True)
+            tier1_redundant = [
+                (d, score) for d, score in scored_adapters
+                if d not in protected and d in redundant_set and adapter_cells_by_dir.get(d, 0) > 0
+            ]
+            tier2_singleton = (
+                [
+                    (d, score) for d, score in scored_adapters
+                    if d not in protected and d not in redundant_set and adapter_cells_by_dir.get(d, 0) > 0
+                ]
+                if allow_non_redundant_eviction
+                else []
+            )
+
+            chosen = []
+            accumulated_cells = 0
+            chosen_redundant = 0
+            for is_redundant, tier in ((True, tier1_redundant), (False, tier2_singleton)):
+                for cand_dir, _score in tier:
+                    if accumulated_cells >= cells_to_free:
+                        break
+                    chosen.append(cand_dir)
+                    accumulated_cells += adapter_cells_by_dir[cand_dir]
+                    if is_redundant:
+                        chosen_redundant += 1
+                if accumulated_cells >= cells_to_free:
+                    break
+
+            if accumulated_cells < cells_to_free:
+                return _make_result(
+                    success=False,
+                    skipped=True,
+                    reason="insufficient_evictable_lora_cells",
+                    cells_needed=cells_to_free,
+                    evictable_cells=accumulated_cells,
+                )
+
+            eviction_result = self.execute_eviction(chosen, max_lora_ratio=max_lora_ratio)
+            evicted_adapters = eviction_result.get('evicted_adapters', [])
+            evicted_cells = eviction_result.get('cells_freed', 0)
+            evicted_redundant_count = sum(1 for d in evicted_adapters if d in redundant_set)
+
+            if self.mem_manager.can_use_mem_size < adapter_cells:
+                after_usage = self.get_lora_memory_usage(max_lora_ratio=max_lora_ratio)
+                return _make_result(
+                    success=False,
+                    skipped=True,
+                    reason="insufficient_pool_after_eviction",
+                    evicted_adapters=evicted_adapters,
+                    evicted_cells=evicted_cells,
+                    evicted_redundant_count=evicted_redundant_count,
+                    post_lora_cells=after_usage['lora_used_cells'],
+                    cells_needed=cells_to_free,
+                    evictable_cells=evicted_cells,
+                )
+
+        # 7. 关闭内部粗粒度阈值淘汰，直接精确加载目标权重并计时
+        load_start = time.perf_counter()
+        self.load_adapters(
+            [adapter],
+            prefetch=False,
+            enable_threshold_eviction=False,
+            max_lora_ratio=max_lora_ratio,
+            active_batch_adapters=protected,
+        )
+        load_time_ms = (time.perf_counter() - load_start) * 1000.0
+
+        if preserve_sec and preserve_sec > 0:
+            self.add_protection(adapter_dir, preserve_sec)
+
+        after_usage = self.get_lora_memory_usage(max_lora_ratio=max_lora_ratio)
+        return _make_result(
+            success=True,
+            evicted_adapters=evicted_adapters,
+            evicted_cells=evicted_cells,
+            evicted_redundant_count=evicted_redundant_count,
+            load_time_ms=load_time_ms,
+            post_lora_cells=after_usage['lora_used_cells'],
+            cells_needed=cells_to_free,
+            evictable_cells=evicted_cells,
+        )
     
 
     # @calculate_time(show=True, min_cost_ms=0)
@@ -911,6 +1140,7 @@ class InferAdapter:
             self.a_len=torch.empty(0, dtype=torch.long, device="cuda")
             self.a_scaling=torch.empty(0, dtype=torch.float16, device="cuda")
             self.idx_map={}
+            self.protected_replicas.clear()
             return
 
         # 情况3：部分保留，部分淘汰
@@ -950,6 +1180,7 @@ class InferAdapter:
             self.last_access_time.pop(adapter_dir, None)
             self.current_request_count.pop(adapter_dir, None)
             self.load_time.pop(adapter_dir, None)
+            self.protected_replicas.pop(adapter_dir, None)
         
         # 更新适配器目录列表
         self.adapter_dirs = new_adapter_dirs

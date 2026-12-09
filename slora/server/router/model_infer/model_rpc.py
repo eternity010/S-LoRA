@@ -502,29 +502,57 @@ class ModelRpcServer(rpyc.Service):
         engine = LoraPEFTBatchInfer(self.model, infer_adapter=self.infer_adapter)
         engine.merge_adapter()
 
-    def exposed_preload_adapter(self, adapter_dir, preserve_sec=30.0):
+    def exposed_preload_adapter(
+        self,
+        adapter_dir,
+        preserve_sec=30.0,
+        waiting_adapters=None,
+        redundant_adapters=None,
+        max_lora_ratio=None,
+        active_peak_kv_cells=0,
+        kv_headroom_cells=0,
+        max_protected_replica_cells=None,
+        allow_non_redundant_eviction=True,
+    ):
         """
-        预加载 adapter 到显存（热门 adapter 多副本机制）
+        预加载 adapter 到显存（安全预算感知的副本预取原语）
 
-        1. 调用 load_adapters 加载权重（内部自动触发淘汰腾出空间）
-        2. 调用 add_protection 加入淘汰保护列表
-        3. 返回 {success: bool, error: str|None}
-
-        Requirements: 2.1, 2.2, 2.3
+        1. 若底层 InferAdapter 支持 preload_adapter，则执行峰值 KV 护栏 +
+           max_lora_ratio 守卫 + 跨卡冗余优先的按需精确淘汰加载；
+        2. 兼容精简测试替身（回退到 load_adapters + add_protection）；
+        3. 返回结构化结果与耗时/淘汰观测指标。
         """
         try:
+            if getattr(self, 'world_size', 1) != 1:
+                waiting_adapters = obtain(waiting_adapters) if waiting_adapters is not None else None
+                redundant_adapters = obtain(redundant_adapters) if redundant_adapters is not None else None
+
             if adapter_dir not in self.adapter_id:
-                return {"success": False, "error": f"Unknown adapter: {adapter_dir}"}
+                return {"success": False, "skipped": False, "reason": "unknown_adapter", "error": f"Unknown adapter: {adapter_dir}"}
 
             adapter = self.adapters[self.adapter_id[adapter_dir]]
             if adapter is None:
-                return {"success": False, "error": f"Adapter is None: {adapter_dir}"}
+                return {"success": False, "skipped": False, "reason": "null_adapter", "error": f"Adapter is None: {adapter_dir}"}
 
-            # 收集活跃批次使用的 adapters 作为保护列表
+            # 收集活跃批次使用的 adapters 作为硬保护列表
             active_adapters = set()
             for batch in self.cache.values():
                 if hasattr(batch, 'adapter_dirs'):
                     active_adapters.update(batch.adapter_dirs)
+
+            if hasattr(self.infer_adapter, 'preload_adapter'):
+                return self.infer_adapter.preload_adapter(
+                    adapter,
+                    preserve_sec=preserve_sec,
+                    active_batch_adapters=active_adapters,
+                    waiting_adapters=set(waiting_adapters) if waiting_adapters else None,
+                    redundant_adapters=set(redundant_adapters) if redundant_adapters else None,
+                    max_lora_ratio=max_lora_ratio,
+                    active_peak_kv_cells=active_peak_kv_cells,
+                    kv_headroom_cells=kv_headroom_cells,
+                    max_protected_replica_cells=max_protected_replica_cells,
+                    allow_non_redundant_eviction=allow_non_redundant_eviction,
+                )
 
             self.infer_adapter.load_adapters(
                 [adapter],
@@ -536,9 +564,9 @@ class ModelRpcServer(rpyc.Service):
             if hasattr(self.infer_adapter, 'add_protection'):
                 self.infer_adapter.add_protection(adapter_dir, preserve_sec)
 
-            return {"success": True, "error": None}
+            return {"success": True, "skipped": False, "reason": None, "error": None}
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            return {"success": False, "skipped": False, "reason": "exception", "error": str(e)}
 
 
 class ModelRpcClient:
@@ -711,20 +739,47 @@ class ModelRpcClient:
         else:
             return ans
 
-    async def preload_adapter(self, adapter_dir, preserve_sec=30.0):
+    async def preload_adapter(
+        self,
+        adapter_dir,
+        preserve_sec=30.0,
+        *,
+        waiting_adapters=None,
+        redundant_adapters=None,
+        max_lora_ratio=None,
+        active_peak_kv_cells=0,
+        kv_headroom_cells=0,
+        max_protected_replica_cells=None,
+        allow_non_redundant_eviction=True,
+    ):
         """
-        预加载 adapter 到显存（热门 adapter 多副本机制）
+        预加载 adapter 到显存（安全预算感知的副本预取原语）
 
         Args:
             adapter_dir: adapter 目录路径
             preserve_sec: 淘汰保护时长（秒），默认 30
+            waiting_adapters: Worker 等待队列中正在等待的 adapter 列表（硬保护）
+            redundant_adapters: Router 视角下跨卡已存在冗余副本的 adapter 列表（优先淘汰）
+            max_lora_ratio: LoRA 最大占用比例（0-1）
+            active_peak_kv_cells: 当前运行/预填充批次的未来峰值 KV 需求
+            kv_headroom_cells: 预取后需保留给后续请求的额外 KV 安全余量
+            max_protected_replica_cells: 可选的受保护副本子配额上限（cells）
+            allow_non_redundant_eviction: 无冗余副本可踢时是否允许淘汰低分闲置单副本
 
         Returns:
-            {success: bool, error: str|None}
-
-        Requirements: 2.1, 2.2, 2.3
+            结构化结果字典（success, skipped, reason, error, load_time_ms, evicted_* 等）
         """
-        ans = self._preload_adapter(adapter_dir, preserve_sec)
+        ans = self._preload_adapter(
+            adapter_dir,
+            preserve_sec,
+            waiting_adapters=waiting_adapters,
+            redundant_adapters=redundant_adapters,
+            max_lora_ratio=max_lora_ratio,
+            active_peak_kv_cells=active_peak_kv_cells,
+            kv_headroom_cells=kv_headroom_cells,
+            max_protected_replica_cells=max_protected_replica_cells,
+            allow_non_redundant_eviction=allow_non_redundant_eviction,
+        )
         if self.use_rpc:
             return await ans
         else:

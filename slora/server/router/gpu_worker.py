@@ -129,6 +129,9 @@ class GPUWorker:
         
         # 模型 hidden_dim（从 model config 自动检测，回退到 args 或默认 4096）
         self._hidden_dim: int = getattr(self.args, 'hidden_dim', None) or 4096
+        self._inflight_preloads: set = set()
+        self._preload_tasks: set = set()
+        self._preload_stats: dict = self._new_preload_stats()
     
     def _setup_gpu(self) -> None:
         """
@@ -716,6 +719,16 @@ class GPUWorker:
         cleared_count = len(self.adapter_cache)
         
         try:
+            # 取消并等待尚未结束的后台预取任务，避免 reset 与预取竞态
+            pending_tasks = list(getattr(self, '_preload_tasks', ()))
+            for task in pending_tasks:
+                if not task.done():
+                    task.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+            if hasattr(self, '_preload_stats'):
+                self._preload_stats = self._new_preload_stats()
+
             async with self._get_adapter_memory_lock():
                 if self.current_batch or self.prefilling_batch:
                     raise RuntimeError("Cannot reset adapters while a batch is in flight")
@@ -748,47 +761,329 @@ class GPUWorker:
                 'error': str(e)
             }
 
-    async def handle_preload_adapter(self, adapter_dir: str, protection_sec: float = 30.0) -> dict:
-        """
-        处理预加载 adapter 指令（热门 adapter 多副本机制）
+    @staticmethod
+    def _new_preload_stats() -> dict:
+        return {
+            "attempts": 0,
+            "succeeded": 0,
+            "already_resident": 0,
+            "skipped": 0,
+            "failed": 0,
+            "skip_reasons": {},
+            "evicted_adapters_total": 0,
+            "evicted_redundant_total": 0,
+            "evicted_cells_total": 0,
+            "load_time_ms_sum": 0.0,
+            "load_time_ms_max": 0.0,
+            "load_count": 0,
+        }
 
-        调用 model_rpc.preload_adapter() 加载权重并加入保护列表。
+    def get_preload_stats(self) -> dict:
+        stats = getattr(self, '_preload_stats', None)
+        if stats is None:
+            return self._new_preload_stats()
+        out = dict(stats)
+        out["skip_reasons"] = dict(stats.get("skip_reasons", {}))
+        load_count = out.get("load_count", 0)
+        out["load_time_ms_avg"] = (
+            out["load_time_ms_sum"] / load_count if load_count > 0 else 0.0
+        )
+        return out
 
-        Args:
-            adapter_dir: adapter 目录路径
-            protection_sec: 淘汰保护时长（秒），默认 30
-
-        Returns:
-            {success: bool, error: str|None, worker_id: int}
-
-        Requirements: 2.1, 2.2, 2.3, 2.7
-        """
-        try:
-            if self.model_rpc is None:
-                return {"success": False, "error": "model_rpc not initialized", "worker_id": self.worker_id}
-
-            async with self._get_adapter_memory_lock():
-                result = await self._change_adapter_memory(
-                    self.model_rpc.preload_adapter, adapter_dir, protection_sec
-                )
-            success = result.get("success", False) if isinstance(result, dict) else False
-            error = result.get("error") if isinstance(result, dict) else str(result)
-
-            if success:
-                print(f"[Worker {self.worker_id}] Preloaded adapter {adapter_dir} (protection={protection_sec}s)")
+    def _record_preload_stat(self, response: dict) -> None:
+        if not hasattr(self, '_preload_stats') or self._preload_stats is None:
+            self._preload_stats = self._new_preload_stats()
+        stats = self._preload_stats
+        stats["attempts"] += 1
+        if response.get("success"):
+            stats["succeeded"] += 1
+            if response.get("already_resident"):
+                stats["already_resident"] += 1
             else:
-                print(f"[Worker {self.worker_id}] Failed to preload adapter {adapter_dir}: {error}")
+                load_ms = float(response.get("load_time_ms") or 0.0)
+                stats["load_count"] += 1
+                stats["load_time_ms_sum"] += load_ms
+                if load_ms > stats["load_time_ms_max"]:
+                    stats["load_time_ms_max"] = load_ms
+        elif response.get("skipped"):
+            stats["skipped"] += 1
+            reason = response.get("reason") or "unknown"
+            stats["skip_reasons"][reason] = stats["skip_reasons"].get(reason, 0) + 1
+        else:
+            stats["failed"] += 1
+        stats["evicted_adapters_total"] += len(response.get("evicted_adapters") or ())
+        stats["evicted_redundant_total"] += int(response.get("evicted_redundant_count") or 0)
+        stats["evicted_cells_total"] += int(response.get("evicted_cells") or 0)
 
-            if self.state_reporter:
+    def _compute_active_peak_kv_cells(self) -> int:
+        """
+        与 ReqQueue._can_add_new_req 完全同口径的活跃批次未来峰值 KV 需求计算。
+        涵盖 current_batch 与 prefilling_batch 中所有未完成请求，防止预取偷走
+        已准入请求未来 Decode 所需的 KV 空间。
+        """
+        entries = []
+        seen_ids = set()
+        for batch in (getattr(self, 'current_batch', None), getattr(self, 'prefilling_batch', None)):
+            if batch is None:
+                continue
+            for req in getattr(batch, 'reqs', ()) or ():
+                if getattr(req, 'aborted', False) or getattr(req, 'has_generate_finished', False):
+                    continue
+                req_id = getattr(req, 'request_id', id(req))
+                if req_id in seen_ids:
+                    continue
+                seen_ids.add(req_id)
+                out_len = len(getattr(req, 'output_ids', ()) or ())
+                input_len = int(getattr(req, 'input_len', 0))
+                max_output_len = int(getattr(req, 'max_output_len', 0))
+                if out_len == 0:
+                    has_run = input_len + 1
+                    left_out = max(0, max_output_len - 1)
+                else:
+                    has_run = input_len + out_len
+                    left_out = max(0, max_output_len - out_len - 1)
+                entries.append((has_run, left_out))
+        if not entries:
+            return 0
+        entries.sort(key=lambda item: -item[1])
+        cum_run = 0
+        peak = 0
+        for idx, (has_run, left_out) in enumerate(entries, start=1):
+            cum_run += has_run
+            candidate = left_out * idx + cum_run
+            if candidate > peak:
+                peak = candidate
+        return int(peak)
+
+    def _collect_waiting_adapters(self) -> list:
+        req_queue = getattr(self, 'req_queue', None)
+        if req_queue is None:
+            return []
+        waiting = set()
+        for req in getattr(req_queue, 'waiting_req_list', ()) or ():
+            if getattr(req, 'aborted', False):
+                continue
+            adapter_dir = getattr(req, 'adapter_dir', None)
+            if adapter_dir is not None:
+                waiting.add(adapter_dir)
+        return sorted(waiting)
+
+    @staticmethod
+    def _supports_extended_preload(preload_fn) -> bool:
+        import inspect
+        target = getattr(preload_fn, 'side_effect', None)
+        if not callable(target):
+            target = preload_fn
+        try:
+            params = inspect.signature(target).parameters
+        except (TypeError, ValueError):
+            return False
+        return 'active_peak_kv_cells' in params
+
+    async def handle_preload_adapter(
+        self,
+        adapter_dir: str,
+        protection_sec: float = 30.0,
+        *,
+        redundant_adapters=None,
+        max_lora_ratio: Optional[float] = None,
+        kv_headroom_cells: Optional[int] = None,
+        max_protected_replica_cells: Optional[int] = None,
+        allow_non_redundant_eviction: bool = True,
+    ) -> dict:
+        """
+        处理预加载 adapter 指令（安全、预算感知的副本预取执行原语）。
+
+        在持有 _adapter_memory_lock 期间：
+        1. 对同一 adapter_dir 的并发重复预取去重；
+        2. 计算当前活跃/预填充批次的未来峰值 KV 需求，防止预取挤占已准入请求的 KV；
+        3. 自动保护等待队列中即将用到的 adapter，并透传 max_lora_ratio 与跨卡冗余提示；
+        4. 记录完整耗时/淘汰/跳过统计，并仅在发生实际变更或失败时触发状态上报。
+        """
+        if not adapter_dir:
+            response = {
+                "success": False,
+                "skipped": True,
+                "reason": "empty_adapter_dir",
+                "error": "adapter_dir is empty",
+                "worker_id": self.worker_id,
+            }
+            self._record_preload_stat(response)
+            return response
+
+        if getattr(self.args, 'no_lora', False):
+            response = {
+                "success": False,
+                "skipped": True,
+                "reason": "no_lora_enabled",
+                "error": None,
+                "worker_id": self.worker_id,
+            }
+            self._record_preload_stat(response)
+            return response
+
+        if self.model_rpc is None:
+            response = {
+                "success": False,
+                "skipped": False,
+                "reason": "model_rpc_uninitialized",
+                "error": "model_rpc not initialized",
+                "worker_id": self.worker_id,
+            }
+            self._record_preload_stat(response)
+            return response
+
+        inflight = getattr(self, '_inflight_preloads', None)
+        if inflight is None:
+            inflight = set()
+            self._inflight_preloads = inflight
+
+        if adapter_dir in inflight:
+            response = {
+                "success": False,
+                "skipped": True,
+                "reason": "already_inflight",
+                "error": None,
+                "worker_id": self.worker_id,
+            }
+            self._record_preload_stat(response)
+            return response
+
+        inflight.add(adapter_dir)
+        should_report = True
+        try:
+            async with self._get_adapter_memory_lock():
+                active_peak_kv_cells = self._compute_active_peak_kv_cells()
+                waiting_adapters = self._collect_waiting_adapters()
+                effective_max_lora_ratio = (
+                    max_lora_ratio
+                    if max_lora_ratio is not None
+                    else getattr(self.args, 'max_lora_ratio', None)
+                )
+                effective_kv_headroom = (
+                    int(kv_headroom_cells)
+                    if kv_headroom_cells is not None
+                    else int(getattr(self.args, 'preload_kv_headroom_cells', 0) or 0)
+                )
+                effective_max_replica_cells = max_protected_replica_cells
+                if effective_max_replica_cells is None:
+                    replica_ratio = getattr(self.args, 'max_replica_lora_ratio', None)
+                    req_queue = getattr(self, 'req_queue', None)
+                    if (
+                        replica_ratio is not None
+                        and 0 < float(replica_ratio) <= 1.0
+                        and req_queue is not None
+                        and getattr(req_queue, 'max_total_tokens', 0) > 0
+                    ):
+                        lora_ratio = effective_max_lora_ratio if (effective_max_lora_ratio and effective_max_lora_ratio > 0) else 1.0
+                        effective_max_replica_cells = int(
+                            req_queue.max_total_tokens * lora_ratio * float(replica_ratio)
+                        )
+
+                preload_fn = self.model_rpc.preload_adapter
+                if self._supports_extended_preload(preload_fn):
+                    result = await self._change_adapter_memory(
+                        preload_fn,
+                        adapter_dir,
+                        protection_sec,
+                        waiting_adapters=waiting_adapters,
+                        redundant_adapters=list(redundant_adapters) if redundant_adapters is not None else None,
+                        max_lora_ratio=effective_max_lora_ratio,
+                        active_peak_kv_cells=active_peak_kv_cells,
+                        kv_headroom_cells=effective_kv_headroom,
+                        max_protected_replica_cells=effective_max_replica_cells,
+                        allow_non_redundant_eviction=bool(allow_non_redundant_eviction),
+                    )
+                else:
+                    result = await self._change_adapter_memory(
+                        preload_fn, adapter_dir, protection_sec
+                    )
+
+            if isinstance(result, dict):
+                response = dict(result)
+                response["success"] = bool(result.get("success", False))
+                response.setdefault("skipped", False)
+                response.setdefault("reason", None)
+                response.setdefault("error", None)
+            else:
+                response = {
+                    "success": False,
+                    "skipped": False,
+                    "reason": "invalid_rpc_response",
+                    "error": str(result),
+                }
+            response["worker_id"] = self.worker_id
+
+            if response["success"]:
+                if response.get("already_resident"):
+                    should_report = False
+                else:
+                    print(
+                        f"[Worker {self.worker_id}] Preloaded adapter {adapter_dir} "
+                        f"(protection={protection_sec}s, evicted={len(response.get('evicted_adapters') or ())}, "
+                        f"load_ms={response.get('load_time_ms', 0.0):.1f})"
+                    )
+            elif response.get("skipped"):
+                should_report = bool(response.get("evicted_adapters"))
+            else:
+                print(f"[Worker {self.worker_id}] Failed to preload adapter {adapter_dir}: {response.get('error')}")
+
+            self._record_preload_stat(response)
+
+            if should_report and self.state_reporter:
                 await self.state_reporter.report_now()
 
-            return {"success": success, "error": error, "worker_id": self.worker_id}
+            return response
 
         except Exception as e:
             print(f"[Worker {self.worker_id}] Exception preloading adapter {adapter_dir}: {e}")
+            response = {
+                "success": False,
+                "skipped": False,
+                "reason": "exception",
+                "error": str(e),
+                "worker_id": self.worker_id,
+            }
+            self._record_preload_stat(response)
             if self.state_reporter:
                 await self.state_reporter.report_now()
-            return {"success": False, "error": str(e), "worker_id": self.worker_id}
+            return response
+        finally:
+            inflight.discard(adapter_dir)
+
+    def _schedule_preload_task(self, request: dict) -> asyncio.Task:
+        """后台调度预取任务，避免 ZMQ 请求接收循环与 ack_dispatch_seq 被阻塞。"""
+        tasks = getattr(self, '_preload_tasks', None)
+        if tasks is None:
+            tasks = set()
+            self._preload_tasks = tasks
+
+        async def _run():
+            try:
+                result = await self.handle_preload_adapter(
+                    request.get('adapter_dir'),
+                    request.get('protection_sec', 30.0),
+                    redundant_adapters=request.get('redundant_adapters'),
+                    max_lora_ratio=request.get('max_lora_ratio'),
+                    kv_headroom_cells=request.get('kv_headroom_cells'),
+                    max_protected_replica_cells=request.get('max_protected_replica_cells'),
+                    allow_non_redundant_eviction=request.get('allow_non_redundant_eviction', True),
+                )
+                if request.get('reply_via_response'):
+                    await self._send_response({
+                        'type': 'preload_adapter_response',
+                        'request_id': request.get('request_id', 'preload'),
+                        **result,
+                    })
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f"[Worker {self.worker_id}] Background preload task error: {exc}")
+
+        task = asyncio.create_task(_run())
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        return task
 
     def _setup_zmq(self, request_port: int, response_port: int) -> None:
         """
@@ -1952,11 +2247,9 @@ class GPUWorker:
                     continue
 
                 if request_type == 'preload_adapter':
-                    # 处理预加载 adapter 命令（热门 adapter 多副本机制）
-                    adapter_dir = request.get('adapter_dir')
-                    protection_sec = request.get('protection_sec', 30.0)
-                    print(f"[Worker {self.worker_id}] Received preload_adapter: {adapter_dir}")
-                    result = await self.handle_preload_adapter(adapter_dir, protection_sec)
+                    # 后台调度预取，不阻塞推理请求接收与 dispatch_seq 确认
+                    print(f"[Worker {self.worker_id}] Received preload_adapter: {request.get('adapter_dir')}")
+                    self._schedule_preload_task(request)
                     continue
                 
                 # 更新接收计数
