@@ -40,7 +40,7 @@ DEFAULT_MAX_REPORT_AGE_S = 0.5
 DEFAULT_MAX_REPLICAS = 2
 DEFAULT_MAX_REPLICA_LORA_RATIO = 0.35
 DEFAULT_PROTECTION_SEC = 8.0
-DEFAULT_INFLIGHT_TIMEOUT_S = 5.0
+DEFAULT_INFLIGHT_TIMEOUT_S = 2.0
 DEFAULT_RWPT_EMA_ALPHA = 0.3
 
 
@@ -551,7 +551,9 @@ class ConflictReplicaController:
                 cached_workers=cand_cached,
                 worker_states=worker_states,
                 adapter_to_workers=adapter_to_workers,
-                resource_risks=resource_risks,
+                # Only reuse Layer 2 per-request risks for the current request's adapter;
+                # other queued candidates are checked directly against the Worker snapshot.
+                resource_risks=(resource_risks if cand_ad == adapter_dir else None),
                 now=now,
             )
             if health_info is None:

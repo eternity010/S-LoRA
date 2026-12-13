@@ -371,6 +371,9 @@ def test_64_health_gates_prefill_cap_aligned_kv_headroom_and_no_preemption():
                                        worker_states={0: s0, 1: s1}, adapter_to_workers=a2w,
                                        mem_conflict_targets={1}, now=t0 + 0.2)
     assert act1 is not None and act1['adapter_dir'] == 'r1'
+    # Simulate Worker 1 completing preload of r1 (protection stays active for full 8.0s)
+    s1.cached_adapters.add('r1')
+    a2w['r1'].add(1)
 
     # If active_peak_kv rises to 10200 -> 15000 - 10200 - 3000 = 1800 < 2048 -> MUST skip!
     s1_tight = make_worker_state(1, cached_adapters=set(idle_res), prefilling_rwpt=0.2 * C,
@@ -392,6 +395,9 @@ def test_64_health_gates_prefill_cap_aligned_kv_headroom_and_no_preemption():
                                        worker_states={0: s0, 1: s1}, adapter_to_workers=a2w,
                                        mem_conflict_targets={1}, now=t0 + 0.6)
     assert act2 is not None and act2['adapter_dir'] == 'r2'
+    # Simulate Worker 1 completing preload of r2 (now 1024/1050 protected for 8.0s)
+    s1.cached_adapters.add('r2')
+    a2w['r2'].add(1)
 
     # r3 at t0 + 2.0 (inside 8s protection window!) -> strict NO preemption -> skipped (replica_budget_full)
     s0.worker_report_time = s1.worker_report_time = t0 + 2.0
@@ -667,3 +673,57 @@ def test_performance_run_receipt_validation_for_replication_mode(tmp_path):
             dict(stats, performance_snapshot=dict(snap, routing=bad_routing)), config, plan, 'run-1',
             now - 1.0, expected_count=0,
         )
+
+
+def test_polish_cross_adapter_risk_isolation_and_2s_inflight_recovery():
+    """Verify #1 (unrelated request risks don't block other candidates) and #3 (2.0s inflight timeout)."""
+    ctl = ConflictReplicaController(
+        num_workers=2, routing_capacity=C, w1=1.0, w2=0.4, max_lora_ratio=0.2,
+        lora_ranks={'hot_r128': 128, 'huge_r16': 16},
+    )
+    assert ctl.inflight_timeout_s == 2.0
+    t0 = 600.0
+    s0 = make_worker_state(0, cached_adapters={'hot_r128', 'huge_r16'}, active_rwpt=2.5 * C,
+                           report_time=t0, snapshot=make_snapshot(resident_adapter_cells={'hot_r128': 512, 'huge_r16': 64}))
+    s1_busy = make_worker_state(1, cached_adapters=set(), prefilling_rwpt=1.5 * C,
+                                report_time=t0, snapshot=make_snapshot(kv_live_cells=2000))
+    a2w = {'hot_r128': {0}, 'huge_r16': {0}}
+
+    # Trigger hot_r128 while worker 1 is briefly prefill-busy
+    for k in range(2):
+        assert ctl.record_routing_decision(
+            adapter_dir='hot_r128', request_rwpt=2500.0, selected_worker=0,
+            worker_states={0: s0, 1: s1_busy}, adapter_to_workers=a2w,
+            mem_conflict_targets={1}, now=t0 + 0.1 * k,
+        ) is None
+
+    # Next request is an UNRELATED 'huge_r16' whose own Layer 2 risk says worker 1 is 'higher'
+    # (e.g. huge prompt), while worker 1's actual snapshot is completely healthy (kv_live=2000, L_prefill=0.1).
+    # hot_r128 MUST NOT be blocked by huge_r16's unrelated per-request risk!
+    t1 = t0 + 0.3
+    s0.worker_report_time = t1
+    s1_ok = make_worker_state(1, cached_adapters=set(), prefilling_rwpt=0.1 * C,
+                              report_time=t1, snapshot=make_snapshot(kv_live_cells=2000))
+    act = ctl.record_routing_decision(
+        adapter_dir='huge_r16', request_rwpt=3000.0, selected_worker=0,
+        worker_states={0: s0, 1: s1_ok}, adapter_to_workers=a2w,
+        resource_risks={0: {'status': 'higher', 'level': 2}, 1: {'status': 'higher', 'level': 2}},
+        now=t1,
+    )
+    assert act is not None
+    assert act['adapter_dir'] == 'hot_r128'
+    assert ('hot_r128', 1) in ctl._inflight_preloads
+    assert 'hot_r128' in ctl._protected_replicas[1]
+
+    # If Worker 1 silently skipped the preload, after 2.0s inflight_timeout_s both inflight &
+    # reserved sub-budget MUST auto-release!
+    t2 = t1 + 2.1
+    s0.worker_report_time = s1_ok.worker_report_time = t2
+    ctl.record_routing_decision(
+        adapter_dir='huge_r16', request_rwpt=1500.0, selected_worker=0,
+        worker_states={0: s0, 1: s1_ok}, adapter_to_workers=a2w, now=t2,
+    )
+    assert ('hot_r128', 1) not in ctl._inflight_preloads
+    assert 'hot_r128' not in ctl._protected_replicas[1]
+    assert ctl.inflight_expired_count == 1
+

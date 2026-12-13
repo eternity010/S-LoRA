@@ -74,6 +74,7 @@ class WorkerState:
     cache_state_valid: bool = True
     batch_forecast_snapshot: Optional[dict] = None
     resource_snapshot: Optional[dict] = None
+    preload_stats: Optional[dict] = None
     
     def has_adapter(self, adapter_dir: str) -> bool:
         """检查是否缓存了指定的 Adapter"""
@@ -121,6 +122,8 @@ class WorkerState:
             result['batch_forecast_snapshot'] = self.batch_forecast_snapshot
         if self.resource_snapshot is not None:
             result['resource_snapshot'] = self.resource_snapshot
+        if self.preload_stats is not None:
+            result['preload_stats'] = self.preload_stats
         return result
     
     @classmethod
@@ -159,6 +162,7 @@ class WorkerState:
             top_k_rwpt_adapters=[tuple(t) for t in data.get('top_k_rwpt_adapters', [])],
             batch_forecast_snapshot=data.get('batch_forecast_snapshot'),
             resource_snapshot=data.get('resource_snapshot'),
+            preload_stats=data.get('preload_stats'),
         )
 
 

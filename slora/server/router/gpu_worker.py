@@ -393,6 +393,11 @@ class GPUWorker:
         ):
             from .resource_routing import worker_resource_snapshot
             result['resource_snapshot'] = worker_resource_snapshot(self)
+        if (
+            getattr(self, '_replication_mode', 'off') != 'off'
+            or getattr(self, '_preload_stats', {}).get('attempts', 0) > 0
+        ):
+            result['preload_stats'] = self.get_preload_stats()
         return result
 
     def _compute_top_k_rwpt_adapters(self, k: int = 5) -> List[Tuple[str, float]]:
@@ -788,6 +793,7 @@ class GPUWorker:
             "load_time_ms_sum": 0.0,
             "load_time_ms_max": 0.0,
             "load_count": 0,
+            "load_time_ms_by_rank": {},
         }
 
     def get_preload_stats(self) -> dict:
@@ -796,6 +802,15 @@ class GPUWorker:
             return self._new_preload_stats()
         out = dict(stats)
         out["skip_reasons"] = dict(stats.get("skip_reasons", {}))
+        by_rank = {}
+        for rk, entry in (stats.get("load_time_ms_by_rank") or {}).items():
+            cnt = entry.get("count", 0)
+            by_rank[rk] = {
+                "count": cnt,
+                "avg_ms": entry.get("sum_ms", 0.0) / cnt if cnt > 0 else 0.0,
+                "max_ms": entry.get("max_ms", 0.0),
+            }
+        out["load_time_ms_by_rank"] = by_rank
         load_count = out.get("load_count", 0)
         out["load_time_ms_avg"] = (
             out["load_time_ms_sum"] / load_count if load_count > 0 else 0.0
@@ -817,6 +832,16 @@ class GPUWorker:
                 stats["load_time_ms_sum"] += load_ms
                 if load_ms > stats["load_time_ms_max"]:
                     stats["load_time_ms_max"] = load_ms
+                adapter_cells = int(response.get("adapter_cells") or 0)
+                if adapter_cells > 0 and adapter_cells % 4 == 0:
+                    rk_key = str(adapter_cells // 4)
+                    rk_bucket = stats.setdefault("load_time_ms_by_rank", {}).setdefault(
+                        rk_key, {"count": 0, "sum_ms": 0.0, "max_ms": 0.0}
+                    )
+                    rk_bucket["count"] += 1
+                    rk_bucket["sum_ms"] += load_ms
+                    if load_ms > rk_bucket["max_ms"]:
+                        rk_bucket["max_ms"] = load_ms
         elif response.get("skipped"):
             stats["skipped"] += 1
             reason = response.get("reason") or "unknown"

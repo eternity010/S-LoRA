@@ -1146,6 +1146,7 @@ class DataParallelRouterManager:
                         return baseline
                 worker_id = self.router.select_worker(adapter_dir, refine_worker=refine_worker)
             elif aware and resource_ctl is not None:
+                resource_ctl.last_decision = None
                 def refine_worker(baseline, candidates):
                     try:
                         return resource_ctl.refine_worker(
@@ -1213,6 +1214,12 @@ class DataParallelRouterManager:
                 await self.request_senders[worker_id].send_json(message)
             except zmq.Again:
                 if aware:
+                    if preload_action is not None and replica_ctl is not None:
+                        replica_ctl.notify_preload_result(
+                            preload_action['adapter_dir'],
+                            preload_action['worker_id'],
+                            success=False,
+                        )
                     self._dispatch_tracker.rollback(worker_id, sequence)
                     self._publish_worker_load(worker_id)
                     self._record_dispatch('dispatch_rollback', worker_id, sequence)
@@ -1223,6 +1230,12 @@ class DataParallelRouterManager:
                 continue
             except (Exception, asyncio.CancelledError) as error:
                 if aware:
+                    if preload_action is not None and replica_ctl is not None:
+                        replica_ctl.notify_preload_result(
+                            preload_action['adapter_dir'],
+                            preload_action['worker_id'],
+                            success=False,
+                        )
                     # Delivery is unknown: retain the reservation and do not replay.
                     self._dispatch_tracker.mark_uncertain(worker_id, sequence)
                     self._publish_worker_load(worker_id)
@@ -1574,7 +1587,8 @@ class DataParallelRouterManager:
                 ack_dispatch_seq=state.ack_dispatch_seq if aware else None,
                 routing_epoch=state.routing_epoch if aware else None,
                 profiled_rank_beta=getattr(self, '_performance_worker_betas', {}).get(worker_id),
-                adapter_startup=getattr(self, '_performance_adapter_startups', {}).get(worker_id))
+                adapter_startup=getattr(self, '_performance_adapter_startups', {}).get(worker_id),
+                preload_stats=getattr(self, '_performance_worker_preload_stats', {}).get(worker_id))
         return dict(version=1, run_id=run_id, router_pid=os.getpid(), routing_epoch=self._routing_epoch,
                     model_dir=os.path.realpath(self.args.model_dir),
                     registered_adapters_sha256=hashlib.sha256(json.dumps(
@@ -2124,6 +2138,10 @@ class DataParallelRouterManager:
                         if not hasattr(self, '_performance_adapter_startups'):
                             self._performance_adapter_startups = {}
                         self._performance_adapter_startups[worker_id] = message['adapter_startup']
+                    if isinstance(message.get('preload_stats'), dict):
+                        if not hasattr(self, '_performance_worker_preload_stats'):
+                            self._performance_worker_preload_stats = {}
+                        self._performance_worker_preload_stats[worker_id] = message['preload_stats']
                 
                 # 缓存 profiled_alpha（一次性，首次收到后不再更新）
                 profiled_alpha = message.get('profiled_alpha')

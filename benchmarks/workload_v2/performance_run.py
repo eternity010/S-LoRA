@@ -624,6 +624,13 @@ def run(config, plan, tokenizer, *, output_dir=None, output_root=DEFAULT_OUTPUT_
                 require(type(rep_stats) is dict and rep_stats.get('mode') == config.replication_mode,
                         'Missing/invalid server replication receipt')
                 current_summary['replication'] = rep_stats
+                worker_preload = {
+                    key: value['preload_stats']
+                    for key, value in after['performance_snapshot']['workers'].items()
+                    if isinstance(value.get('preload_stats'), dict)
+                }
+                if worker_preload:
+                    current_summary['worker_preload_stats'] = worker_preload
             if plan.get('startup', {}).get('cpu_adapter_cache', False):
                 current_summary['adapter_startup'] = {key:value['adapter_startup']
                     for key,value in after['performance_snapshot']['workers'].items()}

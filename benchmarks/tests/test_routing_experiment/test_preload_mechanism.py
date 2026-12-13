@@ -481,6 +481,8 @@ async def test_worker_end_to_end_peak_kv_waiting_protection_and_stats(monkeypatc
     assert stats["evicted_adapters_total"] == 1
     assert stats["evicted_redundant_total"] == 1
     assert stats["evicted_cells_total"] == 512
+    assert "128" in stats["load_time_ms_by_rank"]
+    assert stats["load_time_ms_by_rank"]["128"]["count"] == 1
 
 
 @pytest.mark.asyncio
