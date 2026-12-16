@@ -116,6 +116,7 @@ class ConflictReplicaController:
         size_penalty_alpha: float = DEFAULT_SIZE_PENALTY_ALPHA,
         target_prefill_load_max: float = DEFAULT_TARGET_PREFILL_LOAD_MAX,
         kv_headroom_cells: int = DEFAULT_KV_HEADROOM_CELLS,
+        worker_kv_headroom_cells: Optional[int] = None,
         singleton_min_idle_sec: float = DEFAULT_SINGLETON_MIN_IDLE_SEC,
         zero_singleton_loss_bonus: float = DEFAULT_ZERO_SINGLETON_LOSS_BONUS,
         max_report_age_s: float = DEFAULT_MAX_REPORT_AGE_S,
@@ -141,6 +142,13 @@ class ConflictReplicaController:
             raise ValueError(f'Invalid target_prefill_load_max: {target_prefill_load_max}')
         if kv_headroom_cells < 0:
             raise ValueError(f'Invalid kv_headroom_cells: {kv_headroom_cells}')
+        if worker_kv_headroom_cells is not None and (
+            worker_kv_headroom_cells < 0 or worker_kv_headroom_cells > kv_headroom_cells
+        ):
+            raise ValueError(
+                f'Invalid worker_kv_headroom_cells: {worker_kv_headroom_cells} '
+                f'(must be in [0, {kv_headroom_cells}])'
+            )
         if singleton_min_idle_sec < 0:
             raise ValueError(f'Invalid singleton_min_idle_sec: {singleton_min_idle_sec}')
         if not (0.0 < max_replica_lora_ratio <= 1.0):
@@ -167,6 +175,11 @@ class ConflictReplicaController:
         self.size_penalty_alpha = float(size_penalty_alpha)
         self.target_prefill_load_max = float(target_prefill_load_max)
         self.kv_headroom_cells = int(kv_headroom_cells)
+        self.worker_kv_headroom_cells = (
+            int(worker_kv_headroom_cells)
+            if worker_kv_headroom_cells is not None
+            else (self.kv_headroom_cells // 2)
+        )
         self.singleton_min_idle_sec = float(singleton_min_idle_sec)
         self.zero_singleton_loss_bonus = float(zero_singleton_loss_bonus)
         self.max_report_age_s = float(max_report_age_s)
@@ -229,6 +242,7 @@ class ConflictReplicaController:
             'size_penalty_alpha': self.size_penalty_alpha,
             'target_prefill_load_max': self.target_prefill_load_max,
             'kv_headroom_cells': self.kv_headroom_cells,
+            'worker_kv_headroom_cells': self.worker_kv_headroom_cells,
             'singleton_min_idle_sec': self.singleton_min_idle_sec,
             'max_replicas': self.max_replicas,
             'max_replica_lora_ratio': self.max_replica_lora_ratio,
@@ -339,7 +353,9 @@ class ConflictReplicaController:
         rank = self._get_rank(adapter_dir)
         adapter_cells = 4 * rank
 
-        # Gate 2: Memory health (aligned 1:1 with Worker eviction inside max_lora_cells)
+        # Gate 2: Memory health (aligned 1:1 with Worker eviction inside max_lora_cells;
+        # strict >= kv_headroom_cells prevents replicating long-decoding adapters onto KV-tight
+        # short-job GPUs where incoming heavy requests would cause KV Head-of-Line blocking).
         if resource_risks is not None and target_wid in resource_risks:
             risk = resource_risks[target_wid]
             status = risk.get('status')
@@ -353,6 +369,9 @@ class ConflictReplicaController:
         resident_cells = 0
         resident_by_dir: Dict[str, int] = {}
         worker_protected: Set[str] = set()
+        router_protected = {
+            ad for ad, (exp, _c) in self._protected_replicas[target_wid].items() if exp > now
+        }
 
         if snap is not None:
             if not snap.get('valid'):
@@ -418,9 +437,6 @@ class ConflictReplicaController:
         zero_singleton_loss = False
         if max_lora_cells is not None:
             lora_free_slack = max(0, max_lora_cells - resident_cells)
-            router_protected = {
-                ad for ad, (exp, _c) in self._protected_replicas[target_wid].items() if exp > now
-            }
             hard_protected = worker_protected | router_protected
             redundant_evictable_cells = sum(
                 int(resident_by_dir.get(ad, 4 * self._get_rank(ad)))
@@ -619,7 +635,7 @@ class ConflictReplicaController:
             'protection_sec': self.protection_sec,
             'redundant_adapters': winner['redundant_adapters'],
             'max_lora_ratio': self.max_lora_ratio,
-            'kv_headroom_cells': self.kv_headroom_cells,
+            'kv_headroom_cells': self.worker_kv_headroom_cells,
             'max_protected_replica_cells': winner['max_protected_replica_cells'],
             'allow_non_redundant_eviction': True,
             'singleton_min_idle_sec': self.singleton_min_idle_sec,

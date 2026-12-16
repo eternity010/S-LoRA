@@ -97,9 +97,17 @@ class InferAdapter:
             
             # 更新最后访问时间
             self.last_access_time[adapter_dir] = current_time
-            
-            # 更新当前请求数（增量）
-            self.current_request_count[adapter_dir] = self.current_request_count.get(adapter_dir, 0) + count
+
+        # 以当前批次实际出现次数刷新活跃计数，避免逐 decode step 重复累加导致永久泄漏
+        for ad in self.adapter_dirs:
+            self.current_request_count[ad] = adapter_count.get(ad, 0)
+
+    def sync_active_request_counts(self, active_counts: Dict[str, int]):
+        """以 GPU 真实运行批次中的精确活跃请求数覆盖 current_request_count，防止计数漂移/泄漏。"""
+        self.current_request_count = {
+            ad: int(active_counts.get(ad, 0))
+            for ad in self.adapter_dirs
+        }
     
     def decrease_request_count(self, adapter_dir: str, count: int = 1):
         """
@@ -1150,6 +1158,12 @@ class InferAdapter:
             self.a_len=torch.empty(0, dtype=torch.long, device="cuda")
             self.a_scaling=torch.empty(0, dtype=torch.float16, device="cuda")
             self.idx_map={}
+            self.adapter_scores.clear()
+            self.score_update_counter.clear()
+            self.usage_timestamps.clear()
+            self.last_access_time.clear()
+            self.current_request_count.clear()
+            self.load_time.clear()
             self.protected_replicas.clear()
             return
 

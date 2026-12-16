@@ -135,7 +135,7 @@ $$\text{Priority}(a, j) = \frac{G_{a,j} \cdot \bar{u}_a}{(r_a / r_{\min})^{\alph
 ### 6.4 目标卡选择与淘汰边界（已定稿）
 - **目标卡 4 道健康体检（双健康准入，全满足方可接收副本）**：
   1. **状态新鲜**：心跳未过期（`≤ 0.5 s`）、`cache_state_valid == True`、目标卡未缓存该 adapter 且未在预取中；
-  2. **显存健康（与 Worker 腾笼换鸟 1:1 对齐）**：目标卡不处于第 2 层 `higher` 显存告警档，且按 $\text{KV\_headroom}_j = \text{total\_cells} - \text{active\_peak\_kv}_j - \min(\text{max\_lora\_cells},\; \text{resident\_lora}_j + 4 r_a)$ 计算的预取后剩余峰值 KV 余量 `≥ 2,048 cells`（避免把满载闲置 LoRA 的健康卡误判为 KV 不足）；
+  2. **显存健康（与 Worker 腾笼换鸟 1:1 对齐 + 滞回缓冲 + 防长请求 KV 队头阻塞）**：目标卡不处于第 2 层 `higher` 显存告警档，且按 $\text{KV\_headroom}_j = \text{total\_cells} - \text{active\_peak\_kv}_j - \min(\text{max\_lora\_cells},\; \text{resident\_lora}_j + 4 r_a)$ 计算的预取后剩余峰值 KV 余量 `≥ 2,048 cells`（Worker 侧采用一半 `1,024 cells` 作为飞行期滞回安全垫）。之所以严守 `2,048` 门槛而禁止向 KV 吃紧卡强行原地置换，是因为重 rank 副本是长解码“KV 磁铁”（如 `specialist_r128` 均值输出 `181` tokens vs `extraction_r16` `14` tokens，驻留时长差 `13×`），向 KV 吃紧的短请求快车道复制会引发严重队头阻塞；
   3. **算力健康（与 6.2 软 OR 自洽）**：目标卡自身排队 + 预填充算力未超单卡标定容量 $C = 8,993.4$（即 $L_{\text{prefill}, j} = (\text{pending\_prefill\_tokens}_j + \text{prefilling\_rwpt\_tokens}_j) / C \le 1.0$，不误杀正在平滑 Decode 的健康卡）；**仅当本次触发为纯算力触发（窗口内无显存拦截）时**，额外要求总活跃负载差 $L_{i^*} - L_j > \delta_L$（若由显存拦截触发，命中卡 `higher` 对目标卡 `lower` 且目标卡 $L_{\text{prefill}, j} \le 1.0$ 即直接放行）；
   4. **副本额度未满**：目标卡未过期受保护副本占用 `+ 4 * r ≤` 副本子配额上限。
 - **多卡最健康选卡（3 卡及以上自动生效，2 卡退化为过门槛即选）**：
@@ -168,7 +168,7 @@ $$\text{Health}(j) = \min\Big(\max\big(0,\; 1 - L_{\text{prefill}, j}\big),\; \m
 | | `cooldown_s` | `3.0 s` | 同一 `(a, j)` 预取或跳过后的短冷却期 |
 | **选谁 & 选卡** | `size_penalty_alpha` ($\alpha$) | `0.5` | 亚线性显存惩罚（`1 : 2 : 2.83`） |
 | | `target_prefill_load_max` | `1.0` | 目标卡排队+预填充算力上限（按 $C = 8,993.4$） |
-| | `kv_headroom_cells` | `2,048` | 预取后至少保留 1–2 个分流请求的峰值 KV 余量 |
+| | `kv_headroom_cells` | `2,048`（Worker 滞回 `1,024`） | Router 选卡保留 `≥ 2,048` 峰值 KV 余量（防长解码重 rank 磁铁效应阻塞短请求快车道）；Worker 侧保留 `1,024` 滞回垫防飞行期误拒 |
 | | `singleton_min_idle_sec` | `4.0 s` | 冷孤本护盾，避免误踢常青树热孤本 |
 | **规模与周期** | `max_replicas` | `min(num_workers, 2)` | 双卡支持 `1 → 2` 分流（修掉原 `num_workers - 1 = 1` Bug） |
 | | `max_replica_lora_ratio` | `0.35` | 受保护副本最多借用单卡 LoRA 配额的 35%（`15,000` 池下约 `1,050` cells = 2 个 `r128`） |

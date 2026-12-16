@@ -38,6 +38,7 @@ from slora.server.router.rwpt import (
 from slora.server.router.worker_state_cache import WorkerStateCache
 from slora.server.router.replica_manager import (
     ConflictReplicaController,
+    DEFAULT_KV_HEADROOM_CELLS,
     ReplicaManager,
     validate_replication_mode,
 )
@@ -400,7 +401,7 @@ class DataParallelRouterManager:
             cooldown_s=getattr(self.args, 'cooldown_sec', 3.0),
             protection_sec=getattr(self.args, 'protection_sec', 8.0),
             max_replica_lora_ratio=getattr(self.args, 'max_replica_lora_ratio', 0.35),
-            kv_headroom_cells=getattr(self.args, 'preload_kv_headroom_cells', 2048),
+            kv_headroom_cells=getattr(self.args, 'preload_kv_headroom_cells', DEFAULT_KV_HEADROOM_CELLS),
             singleton_min_idle_sec=getattr(self.args, 'preload_singleton_min_idle_sec', 4.0),
             size_penalty_alpha=getattr(self.args, 'replication_size_penalty_alpha', 0.5),
             max_replicas=getattr(self.args, 'replication_max_replicas', 2),

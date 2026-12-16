@@ -594,3 +594,64 @@ def test_preload_singleton_min_idle_shield_protects_warm_singletons_but_allows_c
     assert res_dup["evicted_redundant_count"] == 1
     assert "hot2" in ia.idx_map
 
+
+def test_decode_step_stats_do_not_leak_current_request_count_and_allow_preload_eviction():
+    """Regression: repeated decode update_adapter_stats_batch + single finish must not ghost-protect idle adapters."""
+    from slora.server.router.model_infer.model_rpc import ModelRpcServer
+
+    ia, _ = make_fake_infer_adapter(
+        tot_size=15000,
+        live_kv_cells=3742,
+        initial_adapters=[
+            ("idle_a", 128),
+            ("idle_b", 128),
+            ("idle_c", 128),
+            ("idle_d", 128),
+            ("active_e", 128),
+        ],
+        scores={"idle_a": 0.1, "idle_b": 0.2, "idle_c": 0.3, "idle_d": 0.4, "active_e": 0.9},
+    )
+    ia.usage_window = 60.0
+    ia.usage_timestamps = {}
+    ia.score_update_counter = {}
+
+    # 1. Simulate 50 decode steps where idle_a and active_e run, then idle_a finishes (1 decrease call)
+    for _ in range(50):
+        ia.update_adapter_stats_batch(["idle_a", "active_e"])
+    assert ia.current_request_count["idle_a"] == 1  # never leaked to 50!
+    assert ia.current_request_count["active_e"] == 1
+
+    ia.decrease_request_count("idle_a", 1)
+    assert ia.current_request_count["idle_a"] == 0
+
+    # 2. Simulate ModelRpcServer._sync_active_request_counts when only active_e remains in self.cache
+    rpc = ModelRpcServer.__new__(ModelRpcServer)
+    rpc.infer_adapter = ia
+    rpc.input_params = SimpleNamespace(bmm=False, no_mem_pool=False)
+    rpc.cache = {1: SimpleNamespace(adapter_dirs=["active_e", "active_e"])}
+    rpc._sync_active_request_counts()
+    assert ia.current_request_count["active_e"] == 2
+    assert ia.current_request_count["idle_a"] == 0
+    assert ia.current_request_count["idle_b"] == 0
+
+    # Make idle_a cold (> 4s) and verify preload_adapter (needs 72 cells over 3000) succeeds by evicting idle_a!
+    now = time.time()
+    ia.last_access_time["idle_a"] = now - 10.0
+    for k in ("idle_b", "idle_c", "idle_d", "active_e"):
+        ia.last_access_time[k] = now - 1.0
+
+    res = ia.preload_adapter(
+        SimpleNamespace(lora_dir="hot_r128", r=128),
+        preserve_sec=8.0,
+        active_batch_adapters={"active_e"},
+        max_lora_ratio=0.2,
+        active_peak_kv_cells=3742,
+        kv_headroom_cells=512,
+        singleton_min_idle_sec=4.0,
+    )
+    assert res["success"] is True
+    assert res["evicted_adapters"] == ["idle_a"]
+    assert "hot_r128" in ia.idx_map
+
+
+

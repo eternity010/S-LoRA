@@ -235,6 +235,40 @@ def test_cache_preserving_guard_protects_hits_and_rescues_same_cache_deficits(mo
     assert picked_2 == 0
     assert ctl.get_stats()['blocked_cache_breaks'] == 2
 
+    # Case 4: Guard must NOT switch higher -> eviction_dependent (ReqQueue does not evict on admission),
+    # and MUST use true retain_deficit (not reclaim_deficit) for emergency_cache_break when idle LoRAs exist!
+    ctl2 = prod.ResourceRoutingController('guard', router)
+    router.set_adapter_ranks({'/adapters/r64': 64, '/adapters/r128': 128})
+    # W0: higher (retained_budget = 896-256 = 640, peak = 640 -> deficit 0, wait: make W0 higher with 300 deficit)
+    # W1: eviction_dependent (has 512 idle r128 -> retained_budget = 1400-512-256 = 632 <= 640, reclaimed = 1144 > 640)
+    s0_h = make_state(0, total=896, resident={}, live=300, load=0, report_time=200.4)
+    s1_ev = make_state(1, total=1400, resident={'/adapters/r128': 512}, live=0, load=500, report_time=200.4)
+    router.update_worker_state(0, s0_h)
+    router.update_worker_state(1, s1_ev)
+    picked_no_ev = router.select_worker(
+        '/adapters/r64',
+        refine_worker=lambda base, cands: ctl2.refine_worker(raw_req, base, cands, router, tracker),
+    )
+    assert picked_no_ev == 0
+    assert ctl2.get_stats()['switch_transitions'].get('higher->eviction_dependent', 0) == 0
+
+    # W0 cached /adapters/r64 + 2048 cells of idle r128s -> reclaim_deficit < 2048,
+    # BUT true retain_deficit >= 2048 (stalls ReqQueue!), while cold W1 is level=0 with headroom >= 1536 -> MUST emergency break!
+    idle_loras = {'/adapters/r64': 256, '/adapters/idle1': 512, '/adapters/idle2': 512,
+                  '/adapters/idle3': 512, '/adapters/idle4': 512}
+    w0_stall = [make_meta('h1', rank=64, length=2400, max_out=400, seq=1)]
+    s0_ev_stall = make_state(0, total=3200, resident=idle_loras, waiting=w0_stall, load=0, report_time=200.4)
+    s1_free = make_state(1, total=4096, resident={}, load=200, report_time=200.4)
+    router.update_worker_state(0, s0_ev_stall)
+    router.update_worker_state(1, s1_free)
+    picked_emg = router.select_worker(
+        '/adapters/r64',
+        refine_worker=lambda base, cands: ctl2.refine_worker(raw_req, base, cands, router, tracker),
+    )
+    assert picked_emg == 1
+    assert ctl2.get_stats()['cache_break_switches'] == 1
+
+
 
 def test_dp_manager_guard_runs_purely_in_memory_and_resets_stats(manager, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)

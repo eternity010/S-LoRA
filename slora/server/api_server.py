@@ -657,7 +657,7 @@ def main():
     parser.add_argument("--max-replica-lora-ratio", type=float, default=0.35,
                         help="受保护副本最多借用单卡 LoRA 配额的比例 (默认: 0.35)")
     parser.add_argument("--preload-kv-headroom-cells", type=int, default=2048,
-                        help="预取后目标卡至少保留的峰值 KV 余量 cells (默认: 2048)")
+                        help="Router 选卡要求预取后至少保留的峰值 KV 余量 cells，Worker 执行端按一半(1024)作为滞回安全垫 (默认: 2048)")
     parser.add_argument("--preload-singleton-min-idle-sec", type=float, default=4.0,
                         help="冷孤本护盾时长秒数，仅淘汰闲置 >= 该时长的单副本 (默认: 4.0)")
     parser.add_argument("--replication-size-penalty-alpha", type=float, default=0.5,

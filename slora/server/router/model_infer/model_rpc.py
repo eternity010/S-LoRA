@@ -177,6 +177,24 @@ class ModelRpcServer(rpyc.Service):
                 if adapter_dir is not None and adapter_dir not in reserve_dirs:
                     self.adapters[id].offload_from_gpu()
 
+    def _sync_active_request_counts(self):
+        """根据 self.cache 中真实在跑的批次精确同步 infer_adapter.current_request_count。"""
+        infer_adapter = getattr(self, 'infer_adapter', None)
+        input_params = getattr(self, 'input_params', None)
+        if (
+            infer_adapter is None
+            or not hasattr(infer_adapter, 'sync_active_request_counts')
+            or getattr(input_params, 'bmm', False)
+            or getattr(input_params, 'no_mem_pool', False)
+        ):
+            return
+        counts = {}
+        for batch in getattr(self, 'cache', {}).values():
+            for adapter_dir in getattr(batch, 'adapter_dirs', ()) or ():
+                if adapter_dir is not None:
+                    counts[adapter_dir] = counts.get(adapter_dir, 0) + 1
+        infer_adapter.sync_active_request_counts(counts)
+
     @torch.no_grad()
     def exposed_update_adapter_stats(self, adapter_dirs):
         """
@@ -189,6 +207,7 @@ class ModelRpcServer(rpyc.Service):
             adapter_dirs = obtain(adapter_dirs)
         if not self.input_params.bmm and not self.input_params.no_mem_pool:
             self.infer_adapter.update_adapter_stats_batch(adapter_dirs)
+            self._sync_active_request_counts()
 
     @torch.no_grad()
     def exposed_decrease_request_counts(self, adapter_dirs):
@@ -273,6 +292,7 @@ class ModelRpcServer(rpyc.Service):
             assert False, "error dtype"
         batch_data = InferBatch.init_batch(batch_id, reqs, dtype, torch.cuda.current_device(), self.model.mem_manager, self.model.vocab_size)
         self.cache[batch_id] = batch_data
+        self._sync_active_request_counts()
         return
     
     # @calculate_time(show=True, min_cost_ms=300)
@@ -297,6 +317,7 @@ class ModelRpcServer(rpyc.Service):
         filter_batch = batch.filter(req_id_list)
         del batch
         self.cache[batch_id] = filter_batch
+        self._sync_active_request_counts()
         return
 
     # @calculate_time(show=True, min_cost_ms=0.1)
@@ -307,6 +328,7 @@ class ModelRpcServer(rpyc.Service):
         del batch1
         del batch2
         self.cache[batch_id1] = m_batch
+        self._sync_active_request_counts()
         return
 
     # @calculate_time(show=True, min_cost_ms=10)
@@ -314,6 +336,7 @@ class ModelRpcServer(rpyc.Service):
         batch = self.cache.pop(batch_id)
         batch.free_self()
         del batch
+        self._sync_active_request_counts()
         # torch.cuda.empty_cache()
         return
     
@@ -535,7 +558,8 @@ class ModelRpcServer(rpyc.Service):
             if adapter is None:
                 return {"success": False, "skipped": False, "reason": "null_adapter", "error": f"Adapter is None: {adapter_dir}"}
 
-            # 收集活跃批次使用的 adapters 作为硬保护列表
+            # 收集活跃批次使用的 adapters 作为硬保护列表，并同步精确活跃请求计数
+            self._sync_active_request_counts()
             active_adapters = set()
             for batch in self.cache.values():
                 if hasattr(batch, 'adapter_dirs'):

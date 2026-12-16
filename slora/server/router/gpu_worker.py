@@ -1069,6 +1069,14 @@ class GPUWorker:
                         f"load_ms={response.get('load_time_ms', 0.0):.1f})"
                     )
             elif response.get("skipped"):
+                print(
+                    f"[Worker {self.worker_id}] Skipped preload {adapter_dir}: "
+                    f"reason={response.get('reason')}, "
+                    f"cells_needed={response.get('cells_needed', 0)}, "
+                    f"evictable={response.get('evictable_cells', 0)}, "
+                    f"peak_kv={response.get('peak_kv_cells', 0)}, "
+                    f"headroom_req={response.get('kv_headroom_cells', 0)}"
+                )
                 should_report = bool(response.get("evicted_adapters"))
             else:
                 print(f"[Worker {self.worker_id}] Failed to preload adapter {adapter_dir}: {response.get('error')}")

@@ -371,6 +371,10 @@ def test_64_health_gates_prefill_cap_aligned_kv_headroom_and_no_preemption():
                                        worker_states={0: s0, 1: s1}, adapter_to_workers=a2w,
                                        mem_conflict_targets={1}, now=t0 + 0.2)
     assert act1 is not None and act1['adapter_dir'] == 'r1'
+    # Router gate uses 2048, while Worker execution guard uses 1024 hysteresis cushion (2048 // 2)
+    assert ctl.get_stats()['kv_headroom_cells'] == 2048
+    assert ctl.get_stats()['worker_kv_headroom_cells'] == 1024
+    assert act1['kv_headroom_cells'] == 1024
     # Simulate Worker 1 completing preload of r1 (protection stays active for full 8.0s)
     s1.cached_adapters.add('r1')
     a2w['r1'].add(1)
@@ -726,4 +730,5 @@ def test_polish_cross_adapter_risk_isolation_and_2s_inflight_recovery():
     assert ('hot_r128', 1) not in ctl._inflight_preloads
     assert 'hot_r128' not in ctl._protected_replicas[1]
     assert ctl.inflight_expired_count == 1
+
 

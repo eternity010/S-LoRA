@@ -194,6 +194,7 @@ def evaluate_worker_risk(state, pending_entries, request, *, epoch, captured_at,
         kv_budget_keep_cache=retained_budget,
         kv_budget_max_reclaim=reclaimed_budget,
         reclaim_deficit=peak - reclaimed_budget,
+        retain_deficit=peak - retained_budget,
         retain_headroom=retained_budget - peak,
         reclaimable_cells_upper_bound=reclaimable,
         concurrency_allowed=slots_ok,
@@ -359,37 +360,44 @@ class ResourceRoutingController:
         reason = None
 
         # 1. Cache-preserving switches (0->0, 1->1, or 0->1): zero cache-hit loss.
+        # In guard mode, align strictly with real S-LoRA ReqQueue._can_add_new_req (which checks
+        # peak < retained_budget without on-demand eviction): level >= 1 stalls admission and
+        # retain_deficit = peak - retained_budget measures true admission deficit; only level == 0
+        # guarantees non-stalling admission (never switch into eviction_dependent).
         if self.mode == 'guard':
-            if base_risk['level'] == 2 and min_same_level < 2:
-                selected = next(wid for wid in same_or_better if risks[wid]['level'] == min_same_level)
+            if base_risk['level'] >= 1 and min_same_level == 0:
+                selected = next(wid for wid in same_or_better if risks[wid]['level'] == 0)
                 reason = 'same_cache_risk_tier'
         elif self.mode == 'tiered':
             if min_same_level < base_risk['level']:
                 selected = next(wid for wid in same_or_better if risks[wid]['level'] == min_same_level)
                 reason = 'same_cache_risk_tier'
 
-        if selected == baseline and base_risk['level'] == 2:
+        tight_level_min = 1 if self.mode == 'guard' else 2
+        deficit_key = 'retain_deficit' if self.mode == 'guard' else 'reclaim_deficit'
+
+        if selected == baseline and base_risk['level'] >= tight_level_min:
             tight_cands = [
                 wid for wid in same_or_better
                 if wid != baseline
                 and risks[wid]['concurrency_allowed']
-                and (base_risk['reclaim_deficit'] - risks[wid]['reclaim_deficit'] >= self.tight_deficit_margin_cells)
+                and (base_risk[deficit_key] - risks[wid][deficit_key] >= self.tight_deficit_margin_cells)
             ]
             if tight_cands:
                 selected = min(
                     tight_cands,
-                    key=lambda wid: (risks[wid]['reclaim_deficit'], ranked_candidates.index(wid)),
+                    key=lambda wid: (risks[wid][deficit_key], ranked_candidates.index(wid)),
                 )
                 reason = 'same_cache_tight_deficit'
 
         # 2. Emergency cache-breaking spillover (1->0): only on severe stall + target keep-cache headroom + cooldown.
         mem_conflict_targets = []
-        if selected == baseline and base_has and base_risk['level'] == 2:
+        if selected == baseline and base_has and base_risk['level'] >= tight_level_min:
             cold_lower = [wid for wid in ranked_candidates if not has_map[wid] and risks[wid]['level'] == 0]
             if cold_lower:
                 eligible = [
                     wid for wid in cold_lower
-                    if base_risk['reclaim_deficit'] >= self.emergency_deficit_cells
+                    if base_risk[deficit_key] >= self.emergency_deficit_cells
                     and risks[wid]['retain_headroom'] >= self.emergency_headroom_cells
                     and (captured_at - self._last_cache_break_at.get(wid, -1e9)) >= self.cache_break_cooldown_s
                 ]
@@ -405,7 +413,7 @@ class ResourceRoutingController:
         self.last_decision['reason'] = reason
         self.last_decision['mem_conflict_targets'] = mem_conflict_targets
 
-        if min_level == 2 and selected == baseline:
+        if min_level >= tight_level_min and selected == baseline:
             self.fallback_counts['all_budgets_tight'] += 1
             return baseline
 
