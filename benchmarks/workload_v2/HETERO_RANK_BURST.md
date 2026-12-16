@@ -132,5 +132,61 @@ env -u CUDA_VISIBLE_DEVICES TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSF
 ```
 
 **当前局限与后续核验项**：
-- 当前四组消融已完成 `seed 2027` 首轮正式验证；定稿前建议在 `seed 2028 / 2029` 上以反序补跑 `TC` vs `RankFlow + Guard` 以给出三随机种子均值与波动范围。
+- 当前主消融已完成 `seed 2027` 完整五组（L1 / L2 / L3）及同卡收口验证；定稿前建议在 `seed 2028 / 2029` 上补跑以给出三随机种子均值与波动范围，并在 `w02_8rps` 上同日补齐 `tc / guard` 同卡对照。
 - 若需直接统计 `TC` 的 Worker 端 `first_memory_rejections` 精确次数，可通过带准入探针的诊断入口单独采集（不与无探针性能结果混算）。
+
+---
+
+## 5. 第 3 层（冲突驱动动态副本 `--replication-mode conflict`）完整消融与机理实证（2026-12-13 ~ 12-16）
+
+设计规范见 [`docs/research/routing-coupled-lora-replication.md`](../../docs/research/routing-coupled-lora-replication.md)（6.1–6.6 节），代码实现与收口提交：`0ea99d6` → `639b87a` → `c709b9a` → `c947fbf`。
+
+### 5.1 五组完整消融与收口同卡公平对照（`seed 2027`）
+
+**（A）首轮五组同卡对比（GPUs `0,1`，`c709b9a`，原始证据 `/home/hzheng/rankflow-results/runs/formal-hetero-burst-seed2027/`）：**
+
+| 策略组 | `run_id` | Cache Hit | Avg TTFT | **P90 TTFT** | **P95 TTFT** | **P99 TTFT** | Max TTFT | P90 Lat | 关键机制遥测 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `TC` | `run-b1701373...` | `49.9%` | `1.614s` | `5.036s` | `5.951s` | `9.483s` | `12.04s` | `11.74s` | 单副本重热点排队死锁 |
+| `RankFlow` (L1) | `run-e5bba91e...` | `48.8%` | `1.528s` | `4.496s` | `5.579s` | `7.970s` | `10.12s` | `11.25s` | 异构算力与活跃批次感知 |
+| `RankFlow + Guard` (L1+L2) | `run-878dcdf1...` | `49.8%` | `1.500s` | `4.616s` | `5.318s` | `6.981s` | `8.73s` | `10.97s` | `blocked_cache_breaks=19`, `same_cache=35` |
+| **`RF + Guard + Conflict` (L1+L2+L3)** | `run-dab8843a...` | **`49.3%`** | **`1.490s`** | **`4.288s`** (`-14.8%` vs TC) | **`5.154s`** (`-13.4%` vs TC) | **`6.712s`** (`-29.2%` vs TC) | **`7.40s`** (`-38.5%` vs TC) | **`10.54s`** (`-10.3%` vs TC) | `blocked_cache_breaks: 19→10`, `same_cache: 35→67`, 预取耗时 `2.3ms` |
+
+- 分角色收益：`phase=burst` P90 `5.03s → 4.53s`（`-9.9%` vs Guard，`-15.6%` vs TC）、P99 `8.11s → 6.82s`（`-15.9%` vs Guard，`-27.8%` vs TC）；此前单独开 Guard 时略微抬升的同窗轻请求 `extraction_r16` P90 从 `5.01s` 直降至 **`4.36s`（`-13.0%`）**。
+
+**（B）收口版同卡同代码公平对照（GPUs `0,2`，提交 `c947fbf`，`kv_headroom=2048` / Worker 滞回 `1024`，原始证据 `/home/hzheng/rankflow-results/runs/formal-hetero-burst-seed2027-final-gpu02/`）：**
+
+| 策略组 | `run_id` | Cache Hit | Avg TTFT | **P90 TTFT** | **P95 TTFT** | **P99 TTFT** | `specialist_r128` Avg / P99 | P95 / P99 Lat | 预取与闭环遥测 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `RankFlow + Guard` | `run-50cb9f1b...` | `49.9%` (`499`) | `1.477s` | `4.584s` | `5.312s` | `7.104s` | `2.099s / 7.061s` | `13.02s / 15.12s` | `blocked_cache_breaks=19`, `same_cache=38` |
+| **`RF + Guard + Conflict`** | `run-7b1b97bd...` | **`49.8%`** (`498`) | `1.538s` | **`4.413s`** (`-3.7%`) | **`5.264s`** (`-0.9%`) | **`6.992s`** (`-1.6%`) | **`1.957s (-6.8%) / 6.670s (-5.5%)`** | **`12.97s / 15.03s`** | **`4/4` (100%) 命中 `r128` 主热点**, `0` 跳过/`0` 失败, `2.25ms`, `evicted=3 (2 redundant)`, `blocked: 19→13`, `same_cache: 38→55` |
+
+- **8/8 轮突发主热点 P90 全胜**：B2 (`rank128-8`) `{0:16,1:1} → {0:8,1:9}` 热点 P90 `5.22s → 4.68s`（`-10.3%`）；B5 (`rank128-20`) `{0:3,1:15} → {0:9,1:9}` 热点 P90 **`5.00s → 3.62s`（`-27.6%`）**、全轮 P90 `4.48s → 3.71s`（`-17.2%`）；B6 (`rank128-24`) 热点 P90 `5.59s → 4.87s`（`-12.9%`）；B7 (`rank128-28`) `{0:15,1:1} → {0:6,1:13}` 热点 P90 **`4.77s → 3.40s`（`-28.7%`）**。
+
+### 5.2 两处底层真 Bug 修复与“KV 磁铁队头阻塞”消融发现
+
+在排查 `h2048` vs `h1024` vs `in_place_only` 期间定位并修复了两处底层 Bug，并获得一条关键系统设计实证（提交 `c947fbf`）：
+1. **修复 `current_request_count` 逐 decode step 计数泄漏**：原 `InferAdapter.update_adapter_stats_batch` 在每个 decode token 步执行 `+= count`，而请求结束仅 `-1`，导致所有曾解码 ≥ 2 token 的闲置 LoRA 永久处于“幽灵保护态”（预取淘汰始终 `evictable=0`）。改为由 `ModelRpcServer._sync_active_request_counts()` 照 `self.cache` 真实在跑批次实时覆盖，彻底打通按需精确淘汰。
+2. **修复 Layer 2 `guard` 模式的 `ReqQueue` 准入口径对齐**：真实 `ReqQueue._can_add_new_req` 在准入时并不现场淘汰闲置 LoRA；将 `guard` 模式改为严格按真实不淘汰缺口 `retain_deficit = peak - retained_budget` 与 `level == 0` 判定，消除 `higher->eviction_dependent` 误切。
+3. **关键机理实证——为何严守 `kv_headroom_cells = 2048` 而拒绝向 KV 吃紧卡原地置换（`run-3bc36b12...` `rankflow_guard_conflict_inplace_r2`）**：
+   - 虽然 `in_place_only=True` 将 `9/9`（100%）预取以 `0` 格净 LoRA 增量成功落地（其中 3 次原地置换落在 B0 / B4 / B7），但这 3 轮突发**无一例外**出现分化：主热点 `specialist_r128`（平均输出 `180.8` tokens，占 KV ~10s）P90 下降 `0.79s ~ 1.19s`，但同窗 `extraction_r16`（平均输出仅 `14.1` tokens，占 KV ~0.6s，快车道短作业）P90 却分别暴涨 **`+1.34s`（B0: `4.18→5.52s`）、`+2.16s`（B4: `3.00→5.16s`）、`+0.52s`（B7: `3.86→4.38s`）**，拖累全量 P90 反弹至 `4.652s`。
+   - **物理结论**：重 rank 副本不仅是 `512` cells 权重，更是**长解码 KV 磁铁**（驻留时长为短请求的 `13×`）；强行复制到 KV 已吃紧的短请求快车道上会引发严重 KV 队头阻塞。Router 侧严守 `kv_headroom_cells = 2048`、Worker 侧留一半 `1024` 滞回垫，是同时保护长重热点与短请求快车道的实证最优解。
+
+### 5.3 稳态 8 RPS 零回退回归验证（`w02_seed2027_production_reference_8rps`）
+
+- 证据目录：`/home/hzheng/rankflow-results/runs/formal-8rps-w02-nt15000-gpu02/rankflow_guard_conflict_final`（`run-2bf87ab4cab04f8082d740cba9380562`，GPUs `0,2`，`num_token=15000`，`1440/1440` 零失败）。
+- **核心结果**：`cache_hit = 50.69%`（`730/1440`），双卡均衡 **`718 : 722`**，Avg TTFT **`0.923s`**，P50 **`0.537s`**，P90 **`2.251s`**，P95 **`2.753s`**，P99 **`3.757s`**，Avg Lat **`3.711s`**，P90 Lat **`7.377s`**。
+- **零抖动机制证明**：全程仅触发 `12` 次候选、派发 `9` 次；其中 `7` 次因目标卡均为活跃/4 秒内热权重被 `singleton_min_idle_sec = 4.0s` 护盾安全原子拦截（**`evicted_adapters_total = 0`**，零热缓存误踢），仅在确有空闲空间时 `0` 淘汰预取 2 次 Top-1 热点 `rank64-12`（耗时 `2.0 ~ 2.2 ms`）。
+
+### 5.4 第 3 层复现命令
+
+```bash
+# 5) RankFlow + Guard + Conflict (Layer 1 + Layer 2 + Layer 3)
+env -u CUDA_VISIBLE_DEVICES TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  python -m benchmarks.workload_v2.performance_replay \
+    --run --gpu-ids 0,2 --cpu-adapter-cache --dataset "$DATASET" --trace "$TRACE" \
+    --routing-strategy adapter-aware --load-metric rwpt_active \
+    --w1 1.0 --w2 0.4 --routing-capacity 8993.4 \
+    --resource-routing-mode guard --replication-mode conflict --num-token 15000 \
+    --output-dir "$OUT_ROOT/rankflow_guard_conflict"
+```
