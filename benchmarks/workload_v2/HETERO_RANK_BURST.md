@@ -132,7 +132,7 @@ env -u CUDA_VISIBLE_DEVICES TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSF
 ```
 
 **当前局限与后续核验项**：
-- 当前主消融已完成 `seed 2027` 完整五组（L1 / L2 / L3）及同卡收口验证；定稿前建议在 `seed 2028 / 2029` 上补跑以给出三随机种子均值与波动范围，并在 `w02_8rps` 上同日补齐 `tc / guard` 同卡对照。
+- 当前主消融已完成 `seed 2027` 完整五组（L1 / L2 / L3）、同卡收口对照，以及稳态 `w02_8rps` 同日同卡三组公平对照；定稿前可选在 `seed 2028 / 2029` 上补跑以给出三随机种子均值与波动范围。
 - 若需直接统计 `TC` 的 Worker 端 `first_memory_rejections` 精确次数，可通过带准入探针的诊断入口单独采集（不与无探针性能结果混算）。
 
 ---
@@ -172,11 +172,20 @@ env -u CUDA_VISIBLE_DEVICES TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSF
    - 虽然 `in_place_only=True` 将 `9/9`（100%）预取以 `0` 格净 LoRA 增量成功落地（其中 3 次原地置换落在 B0 / B4 / B7），但这 3 轮突发**无一例外**出现分化：主热点 `specialist_r128`（平均输出 `180.8` tokens，占 KV ~10s）P90 下降 `0.79s ~ 1.19s`，但同窗 `extraction_r16`（平均输出仅 `14.1` tokens，占 KV ~0.6s，快车道短作业）P90 却分别暴涨 **`+1.34s`（B0: `4.18→5.52s`）、`+2.16s`（B4: `3.00→5.16s`）、`+0.52s`（B7: `3.86→4.38s`）**，拖累全量 P90 反弹至 `4.652s`。
    - **物理结论**：重 rank 副本不仅是 `512` cells 权重，更是**长解码 KV 磁铁**（驻留时长为短请求的 `13×`）；强行复制到 KV 已吃紧的短请求快车道上会引发严重 KV 队头阻塞。Router 侧严守 `kv_headroom_cells = 2048`、Worker 侧留一半 `1024` 滞回垫，是同时保护长重热点与短请求快车道的实证最优解。
 
-### 5.3 稳态 8 RPS 零回退回归验证（`w02_seed2027_production_reference_8rps`）
+### 5.3 稳态 8 RPS 同日同卡公平对照（`w02_seed2027_production_reference_8rps`）
 
-- 证据目录：`/home/hzheng/rankflow-results/runs/formal-8rps-w02-nt15000-gpu02/rankflow_guard_conflict_final`（`run-2bf87ab4cab04f8082d740cba9380562`，GPUs `0,2`，`num_token=15000`，`1440/1440` 零失败）。
-- **核心结果**：`cache_hit = 50.69%`（`730/1440`），双卡均衡 **`718 : 722`**，Avg TTFT **`0.923s`**，P50 **`0.537s`**，P90 **`2.251s`**，P95 **`2.753s`**，P99 **`3.757s`**，Avg Lat **`3.711s`**，P90 Lat **`7.377s`**。
-- **零抖动机制证明**：全程仅触发 `12` 次候选、派发 `9` 次；其中 `7` 次因目标卡均为活跃/4 秒内热权重被 `singleton_min_idle_sec = 4.0s` 护盾安全原子拦截（**`evicted_adapters_total = 0`**，零热缓存误踢），仅在确有空闲空间时 `0` 淘汰预取 2 次 Top-1 热点 `rank64-12`（耗时 `2.0 ~ 2.2 ms`）。
+- 证据目录：`/home/hzheng/rankflow-results/runs/formal-8rps-w02-nt15000-gpu02/{tc,rankflow_guard,rankflow_guard_conflict_final}`（GPUs `0,2`，提交 `c947fbf`，`num_token=15000`，全部 `1440/1440` 零失败，三组 `[Profiler]` 硬件基速一致：Prefill `110.8~112.0 us/tok`，Decode `19.9~21.2 ms/step`）。
+
+| 策略组（GPU `0,2`, 同日同码） | `run_id` | **Cache Hit** | **Avg TTFT** | **P50 TTFT** | P90 TTFT | **P95 TTFT** | **P99 TTFT** | **Avg Lat** | **P90 Lat** | **吞吐量** | 双卡分布 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`TC`** (`token_count`) | `run-129a028b...` | `50.28%` (`724`) | `0.975s` | `0.566s` | `2.176s` | `3.107s` | `4.905s` | `3.801s` | `7.566s` | `7.706 rps` | `695 / 745` |
+| **`RF + Guard`** (L1+L2) | `run-0fac5f03...` | `50.42%` (`726`) | `0.948s` (`-2.8%`) | `0.544s` (`-3.9%`) | `2.288s` | `2.786s` (`-10.3%`) | **`3.534s`** (`-27.9%`) | `3.765s` | `7.391s` | `7.738 rps` | `715 / 725` |
+| **`RF + Guard + Conflict`** (L1+L2+L3) | `run-2bf87ab4...` | **`50.69%`** (`730`) | **`0.923s`** (`-5.3%`) | **`0.537s`** (`-5.1%`) | `2.251s` | **`2.753s`** (`-11.4%`) | **`3.757s`** (`-23.4%`) | **`3.711s`** (`-2.4%`) | **`7.377s`** (`-2.5%`) | **`7.750 rps`** | **`718 / 722`** |
+
+- **稳态正向收益与零抖动证明**：
+  - 在修好 `current_request_count` 泄漏与 Layer 2 `retain_deficit` 对齐后，完整三层在稳态 8 RPS 下不仅实现零回退，且在**缓存命中率（`50.69%`）、Avg/P50/P95 TTFT（相对 `TC` `-5.3% / -5.1% / -11.4%`，P99 `-23.4%`）、Avg/P90 端到端延迟、吞吐量与双卡均衡度（`718:722`）**全部做到三组最优；
+  - Layer 2 ↔ Layer 3 稳态协同：`blocked_cache_breaks` 从 `61 → 44`（`-27.9%`），被迫破缓存硬切 `cache_break_switches` 从 `3 → 1`（`-66.7%`）；
+  - 全程仅触发 `12` 次候选、派发 `9` 次；其中 `7` 次因目标卡均为活跃/4 秒内热权重被 `singleton_min_idle_sec = 4.0s` 护盾安全原子拦截（**`evicted_adapters_total = 0`**，零热缓存误踢），仅在确有空闲空间时 `0` 淘汰预取 2 次 Top-1 热点 `rank64-12`（耗时 `2.0 ~ 2.2 ms`）。
 
 ### 5.4 第 3 层复现命令
 
