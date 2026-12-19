@@ -1,5 +1,7 @@
 # 路由与 LoRA 副本联动研究笔记（MoE 启发与方法设计）
 
+> **阅读指引（2026-12-19）**：本文第 1–5 节保留早期文献调研与初版推演过程（含早期指数衰减草稿）；**最终定稿算法、代码实现与论文方法口径请直接以第 6 节为准**，正式多组消融与稳态验证结果见 [`HETERO_RANK_BURST.md`](../../benchmarks/workload_v2/HETERO_RANK_BURST.md) 第 5 节，全仓文档索引见 [`docs/README.md`](../README.md)。
+
 记录日期：2026-12-04。承接 [`RANKFLOW_IMPROVEMENT_PLAN.md`](../../RANKFLOW_IMPROVEMENT_PLAN.md) 中第一部分（同构 3×L40 上的 RankFlow 路由）的扩充讨论，归档 MoE 副本配置文献调研、路由反事实冲突驱动的副本联动方案，以及与既有 LoRA 服务工作的创新点边界。
 
 ---

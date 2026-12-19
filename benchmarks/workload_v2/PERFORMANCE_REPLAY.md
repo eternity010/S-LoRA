@@ -78,6 +78,29 @@ python -m benchmarks.workload_v2.performance_replay \
 `token_count` 或 `rwpt`。对比时保持 trace、物理 GPU、pool 和其他资源设置一致。
 beta/w2 是候选配置，不自动搜索，也不声称最优。
 
+### 三层协同路由与动态副本参数（Layer 1 / 2 / 3）
+
+当前正式消融（见 [HETERO_RANK_BURST.md](HETERO_RANK_BURST.md) 与总入口 [docs/README.md](../../docs/README.md)）额外支持以下开关，均默认关闭以确保既有基线零行为变化：
+
+- `--routing-capacity <float>`：显式传入单卡标定算力容量（L40 + LLaMA-2-7B 标定值 `8993.4`，见 [CAPACITY_CALIBRATION.md](CAPACITY_CALIBRATION.md)）；
+- `--resource-routing-mode {off,guard}`（默认 `off`）：启用 Layer 2 保亲和统一显存池准入护栏；启用后顶层 `summary.json` 自动记录 `resource_routing` 遥测块（`comparable_coverage`、`same_cache_switches`、`cache_break_switches`、`blocked_cache_breaks` 等）；
+- `--replication-mode {off,legacy,conflict}`（默认 `off`）：启用 Layer 3 动态副本机制（`conflict` 为冲突驱动预算感知终版，默认 `kv_headroom=2048` / Worker 滞回 `1024`、`window=4.0s`、`protection=8.0s`；`legacy` 为按热度对照基线）；启用后顶层 `summary.json` 自动记录 `replication` 与 `worker_preload_stats` 遥测块。
+
+完整三层推荐命令示例（正式双 L40 配置）：
+
+```bash
+env -u CUDA_VISIBLE_DEVICES TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+python -m benchmarks.workload_v2.performance_replay \
+  --run --gpu-ids 0,1 --cpu-adapter-cache \
+  --dataset benchmarks/workload_v2/outputs/azure_llama2_v2_hetero_rank_burst_200s \
+  --trace traces/w00_seed2027_hetero_rank_burst_200s_5rps.jsonl \
+  --routing-strategy adapter-aware --load-metric rwpt_active \
+  --w1 1.0 --w2 0.4 --routing-capacity 8993.4 \
+  --resource-routing-mode guard --replication-mode conflict \
+  --num-token 15000 \
+  --output-dir /home/hzheng/rankflow-results/runs/<exp_name>
+```
+
 可选的启动优化 `--cpu-adapter-cache` 默认关闭；初版只复用 Worker 内的 CPU
 权重准备结果，不合并逻辑 adapter 的 GPU 状态，出错回退旧加载器。
 它已通过当前双 L40 配置的真实 GPU 启动与回放验收。开关和实际回退情况均记录在结果中；

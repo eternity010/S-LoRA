@@ -11,7 +11,10 @@
 - `common.py`：冻结的 prompt 配方、adapter 目录、配额和统计定义。
 - `tests/test_dataset.py`：CPU 回归。
 - `outputs/azure_llama2_v2_release1/`：已生成数据，仅存本机，Git 忽略大文件。
-- `RELEASE1.md`：本次实际提取与审计结果。
+- `RELEASE1.md`：Release 1 实际提取与审计结果。
+- `DATASETS_CATALOG.md`：论文实验设置用数据集总手册（涵盖稳态矩阵、反混淆突发基准与历史归档）。
+- `HETERO_RANK_BURST.md`：反混淆异构突发基准及三层协同（L1/L2/L3）完整正式消融结果。
+- 全仓文档总入口见 [docs/README.md](../../docs/README.md)。
 
 ## 冻结规则
 
@@ -108,7 +111,8 @@ CUDA_VISIBLE_DEVICES='' python -m pytest -q benchmarks/workload_v2/tests
 新版性能入口、CPU 验收及指标口径见
 [PERFORMANCE_REPLAY.md](PERFORMANCE_REPLAY.md)。`--dry-run` 仅做 CPU 预检，
 `--run` 管理独占 GPU 的 fresh-server 实验、配置回执、排空和结果保存。
-完整运行器已完成 CPU 验收，真实 GPU 端到端性能验收仍待进行；不自动关联数据库。
+完整运行器已完成 CPU 验收及多轮双 L40 真实 GPU 正式回放（详见
+[HETERO_RANK_BURST.md](HETERO_RANK_BURST.md)）；不自动关联数据库。
 
 ```text
 outputs/azure_llama2_v2_release1/
