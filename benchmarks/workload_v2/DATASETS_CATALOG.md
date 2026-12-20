@@ -142,16 +142,16 @@
 4. **独立实例口径**：不同窗口（`w00/w01/w02`）或不同标签种子（`2027/2028/2029`）构成**不同负载实例**，用于验证跨实例泛化性；与同一轨迹上的重复运行严格区分。
 5. **模型与缓存口径**：LLaMA-2-7B + 100 个逻辑 Adapter（底层复用 3 档原生权重模板，开启 `--cpu-adapter-cache` 仅加速冷启动，回放前执行冷 GPU 缓存复位；关闭前缀缓存）。
 
-### 5.2 正式实验覆盖进度表（截至 2026-12-19）
+### 5.2 正式实验覆盖进度表（截至 2026-12-20）
 
 | 数据集与核心切片 | 硬件 / 显存池 | 已完成正式实验（`performance_result=true`） | 证据目录（`/home/hzheng/rankflow-results/runs/...`） | 论文定稿建议 |
 | :--- | :---: | :--- | :--- | :--- |
-| **`hetero_rank_burst_200s` (`seed 2027`)** | 2×L40, `num_token=15000` | ✅ 完整五组（`RR / TC / RF / RF+Guard / RF+Guard+Conflict`）+ 收口同卡对照（GPU `0,2`）+ KV 磁铁反证消融 | `formal-hetero-burst-seed2027/`<br>`formal-hetero-burst-seed2027-final-gpu02/` | **主消融表已完备**（可作为论文主图/主表） |
+| **`hetero_rank_burst_200s` (`seed 2027`)** | 2×L40, `num_token=15000` | ✅ 完整五组（`RR / TC / RF / RF+Guard / RF+Guard+Conflict`）+ 收口同卡对照（GPU `0,2`）+ KV 磁铁反证消融 + QPS 热度复制对照（`popularity`） | `formal-hetero-burst-seed2027/`<br>`formal-hetero-burst-seed2027-final-gpu02/`<br>`formal-popularity-ablation-gpu01/` | **主消融表已完备**（可按需再补 1 组干净同日 `conflict` 与稳态 `popularity`） |
 | **`hetero_rank_burst_200s` (`seed 2028`)** | 2×L40 (GPU `0,1`), `15000` | ✅ 已完成三组同卡公平对照（`TC / RF+Guard / RF+Guard+Conflict`，提交 `0827968`，全部 `1000/1000`） | `formal-hetero-burst-seed2028-gpu01/` | 已与 `seed 2027` 相互印证；结果已归档至 [`HETERO_RANK_BURST.md`](HETERO_RANK_BURST.md) 第 5.4 节 |
 | **`hetero_rank_burst_200s` (`seed 2029`)** | 2×L40, `15000` | ⬜ 尚未运行 | — | 建议补齐 `TC / RF / RF+Guard / RF+Guard+Conflict` 凑齐 3 种子 |
 | **`release1` (`w02 / seed2027 / production_reference / 8rps`)** | 2×L40 (GPU `0,2`), `15000` | ✅ 同日同卡三组公平对照（`TC / RF+Guard / RF+Guard+Conflict`，提交 `c947fbf`） | `formal-8rps-w02-nt15000-gpu02/` | **稳态主对照表已完备**（可按需补跑 `RR` 与 `RF` 凑齐五组） |
 | **`release1` (`w00 / seed2027 / production_reference / 10rps`)** | 2×L40, `num_token=22000` | ✅ 早期超载区对照（`TC / RF+Guard` 等） | `formal-10rps-nt22000/` | 如需画 `6 / 8 / 10 RPS` 负载曲线，建议在终版 `c947fbf` 统一 `num_token=15000` 重跑 |
-| **`release1` (`balanced` & `low_rank_hot`, `8rps`)** | 2×L40, `15000` | ⬜ 尚未在终版三层上运行 | — | 论文“Rank 分布敏感性”小节首选补跑项 |
+| **`release1` (`balanced` & `low_rank_hot`, `8rps`)** | 2×L40, `15000` | ⬜ 已排入下一步计划（见第 5.4 节） | — | 论文“Rank 分布敏感性”小节首选补跑项 |
 | **`release1` (`w01` 独立窗口)** | 2×L40, `15000` | ⬜ 尚未运行 | — | 可选独立泛化窗口验证 |
 
 ### 5.3 常用复现路径速查
@@ -169,4 +169,56 @@ TRACE_STEADY=traces/w02_seed2027_production_reference_8rps.jsonl
 DATASET_BURST=benchmarks/workload_v2/outputs/azure_llama2_v2_hetero_rank_burst_200s
 # 三个独立种子：seed2027 / seed2028 / seed2029
 TRACE_BURST=traces/w00_seed2027_hetero_rank_burst_200s_5rps.jsonl
+```
+
+### 5.4 待执行实验计划：稳态 Rank 分布敏感性实验（`w02 / seed 2027 / 8 RPS`）
+
+- **论文定位**：支撑实验章节独立小节《不同 LoRA Rank 分布下的鲁棒性与稳健性分析》，回答“当线上 Rank 占比从高 Rank 偏多切换为三档均衡或轻量主导时，三层协同机制是否依然有效且在轻量场景下零负优化”。
+- **控制变量设计**：固定同一稳态底盘（`w02 / seed 2027 / 8 RPS`，`1440` 请求 / `180 s`，每条请求的到达时间与输入/输出长度完全一致），仅改变 Rank 配额分布：
+  1. `production_reference`（`115 / 756 / 569`，中高 Rank 主导）— ✅ 已在 `formal-8rps-w02-nt15000-gpu02` 跑齐 `TC / RF+Guard / RF+Guard+Conflict`；
+  2. `balanced`（`480 / 480 / 480`，三档均衡）— ⬜ 待补跑 3 组；
+  3. `low_rank_hot`（`1047 / 262 / 131`，轻量 `r16` 主导）— ⬜ 待补跑 3 组。
+- **开跑前与跑后环境体检要求**：
+  - 开跑前确认 `uptime` 1 分钟 `load average < 4` 且选定双卡完全空闲（避免宿主机多进程 CPU 争抢导致控制面降频与 `stale_report`）；
+  - 跑完核对 `tracked_worktree_dirty=false`、各组 `[Profiler]` 基速一致且 `stale_report ≤ 1`。
+- **一键串跑命令（6 组约 27 分钟；若希望全部 3 分布同日同卡跑齐，把循环改成 `balanced low_rank_hot production_reference` 即可）**：
+
+```bash
+conda activate slora
+cd /home/hzheng/S-LoRA
+
+DATASET=benchmarks/workload_v2/outputs/azure_llama2_v2_release1
+OUT_ROOT=/home/hzheng/rankflow-results/runs/formal-rank-sensitivity-w02-8rps-gpu01
+
+for SCENARIO in balanced low_rank_hot; do
+  TRACE="traces/w02_seed2027_${SCENARIO}_8rps.jsonl"
+
+  env -u CUDA_VISIBLE_DEVICES \
+    TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+    python -m benchmarks.workload_v2.performance_replay \
+      --run --gpu-ids 0,1 --cpu-adapter-cache \
+      --dataset "$DATASET" --trace "$TRACE" \
+      --routing-strategy adapter-aware --load-metric token_count \
+      --w1 1.0 --w2 0.4 --num-token 15000 \
+      --output-dir "$OUT_ROOT/${SCENARIO}_tc" && \
+  env -u CUDA_VISIBLE_DEVICES \
+    TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+    python -m benchmarks.workload_v2.performance_replay \
+      --run --gpu-ids 0,1 --cpu-adapter-cache \
+      --dataset "$DATASET" --trace "$TRACE" \
+      --routing-strategy adapter-aware --load-metric rwpt_active \
+      --w1 1.0 --w2 0.4 --routing-capacity 8993.4 \
+      --resource-routing-mode guard --num-token 15000 \
+      --output-dir "$OUT_ROOT/${SCENARIO}_rankflow_guard" && \
+  env -u CUDA_VISIBLE_DEVICES \
+    TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+    python -m benchmarks.workload_v2.performance_replay \
+      --run --gpu-ids 0,1 --cpu-adapter-cache \
+      --dataset "$DATASET" --trace "$TRACE" \
+      --routing-strategy adapter-aware --load-metric rwpt_active \
+      --w1 1.0 --w2 0.4 --routing-capacity 8993.4 \
+      --resource-routing-mode guard --replication-mode conflict \
+      --num-token 15000 \
+      --output-dir "$OUT_ROOT/${SCENARIO}_rankflow_guard_conflict" || break
+done
 ```
