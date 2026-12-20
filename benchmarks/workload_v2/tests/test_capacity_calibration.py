@@ -85,3 +85,34 @@ def test_make_phase_trace_rejects_oversized_or_nonpositive_request(tmp_path):
         make_phase_trace(source, tmp_path / 'o2.jsonl', rate=0, duration_s=10)
     with pytest.raises(ValueError):
         make_phase_trace(source, tmp_path / 'o3.jsonl', rate=1.0, duration_s=0)
+
+
+def test_capacity_sampler_interval_and_append(tmp_path, monkeypatch):
+    from slora.server.router.dp_manager import DataParallelRouterManager
+    from benchmarks.workload_v2.capacity_sweep import phase_pressure
+
+    mgr = object.__new__(DataParallelRouterManager)
+    monkeypatch.delenv('SLORA_CAPACITY_SAMPLE_INTERVAL_S', raising=False)
+    assert mgr._resolve_capacity_sample_interval() == pytest.approx(0.5)
+    monkeypatch.setenv('SLORA_CAPACITY_SAMPLE_INTERVAL_S', '0.25')
+    assert mgr._resolve_capacity_sample_interval() == pytest.approx(0.25)
+    monkeypatch.setenv('SLORA_CAPACITY_SAMPLE_INTERVAL_S', '0.01')
+    assert mgr._resolve_capacity_sample_interval() == pytest.approx(0.1)
+    monkeypatch.setenv('SLORA_CAPACITY_SAMPLE_INTERVAL_S', 'bad')
+    assert mgr._resolve_capacity_sample_interval() == pytest.approx(0.5)
+
+    sample_file = tmp_path / 'samples.jsonl'
+    monkeypatch.setenv('SLORA_PERFORMANCE_RUN_ID', 'test-cap-run')
+    vals = [1000, 2000, 3000, 4000, 5000]
+    it = iter(vals)
+    mgr._performance_snapshot = lambda run_id: {
+        'run_id': run_id,
+        'workers': {'0': {'pending_prefill_tokens': 0, 'prefilling_rwpt_tokens': 0, 'active_rwpt_tokens': next(it)}},
+    }
+    for _ in vals:
+        assert mgr._append_capacity_sample(str(sample_file)) is True
+    stats = phase_pressure(sample_file)
+    assert stats['samples'] == 5
+    assert stats['pressure_p50_rwpt'] == pytest.approx(3000.0)
+    assert stats['pressure_rwpt'] == pytest.approx(4800.0)
+

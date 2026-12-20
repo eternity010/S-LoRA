@@ -1703,7 +1703,11 @@ class DataParallelRouterManager:
                 json.dump(stats_data, f)
             os.rename(temp_file, stats_file)
             capacity_samples = os.environ.get('SLORA_CAPACITY_SAMPLES')
-            if capacity_samples and stats_data.get('performance_snapshot') is not None:
+            if (
+                capacity_samples
+                and not getattr(self, '_capacity_sampler_active', False)
+                and stats_data.get('performance_snapshot') is not None
+            ):
                 with open(capacity_samples, 'a') as handle:
                     handle.write(json.dumps(stats_data, sort_keys=True) + '\n')
         except Exception as e:
@@ -1937,6 +1941,54 @@ class DataParallelRouterManager:
                 import traceback
                 traceback.print_exc()
     
+    def _resolve_capacity_sample_interval(self) -> float:
+        raw = os.environ.get('SLORA_CAPACITY_SAMPLE_INTERVAL_S', '0.5')
+        try:
+            interval = float(raw)
+        except (TypeError, ValueError):
+            interval = 0.5
+        if interval <= 0:
+            interval = 0.5
+        return max(0.1, interval)
+
+    def _append_capacity_sample(self, sample_file: str) -> bool:
+        """Append one lightweight worker-pressure snapshot for capacity calibration."""
+        performance_run_id = os.environ.get('SLORA_PERFORMANCE_RUN_ID')
+        if not sample_file or not performance_run_id:
+            return False
+        record = {
+            'timestamp': time.time(),
+            'performance_snapshot': self._performance_snapshot(performance_run_id),
+        }
+        with open(sample_file, 'a') as handle:
+            handle.write(json.dumps(record, sort_keys=True) + '\n')
+        return True
+
+    async def _sample_capacity_pressure(self) -> None:
+        """High-frequency (default 0.5s) capacity-calibration sampler.
+
+        Active only when SLORA_CAPACITY_SAMPLES is explicitly set; zero overhead
+        during normal inference or formal performance_replay runs.
+        """
+        sample_file = os.environ.get('SLORA_CAPACITY_SAMPLES')
+        if not sample_file:
+            return
+        interval = self._resolve_capacity_sample_interval()
+        self._capacity_sampler_active = True
+        while not self.workers_ready:
+            await asyncio.sleep(0.2)
+        print(f"[DataParallelRouterManager] Capacity pressure sampler started "
+              f"(interval: {interval:.2f}s, file: {sample_file})")
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                try:
+                    self._append_capacity_sample(sample_file)
+                except Exception as e:
+                    print(f"[DataParallelRouterManager] Warning: Failed to append capacity sample: {e}")
+        finally:
+            self._capacity_sampler_active = False
+
     async def run(self) -> None:
         """
         主循环 - 持续接收和路由请求
@@ -1969,6 +2021,11 @@ class DataParallelRouterManager:
         # 启动统计报告后台任务（Requirement 8.2）
         stats_task = asyncio.create_task(self._print_statistics())
         print(f"[DataParallelRouterManager] Statistics reporting task started")
+
+        # 仅在标定模式设置 SLORA_CAPACITY_SAMPLES 时启动高频采样协程（默认 0.5s）
+        capacity_sample_task = None
+        if os.environ.get('SLORA_CAPACITY_SAMPLES'):
+            capacity_sample_task = asyncio.create_task(self._sample_capacity_pressure())
         
         # Receive Worker states for routing and strategy-independent cache metrics.
         state_receiver_task = None

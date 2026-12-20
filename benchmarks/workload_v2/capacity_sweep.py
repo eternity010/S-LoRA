@@ -67,7 +67,10 @@ def phase_pressure(sample_file):
 
 
 def run_sweep(dataset, trace_name, output, gpu_ids, rates, *, warmup_s=15, measure_s=45,
-              beta=.00954, w1=1., w2=.4, num_token=15000, cpu_adapter_cache=True):
+              beta=.00954, w1=1., w2=.4, num_token=15000, cpu_adapter_cache=True,
+              sample_interval_s=0.5):
+    if sample_interval_s <= 0:
+        raise ValueError(f'sample_interval_s must be positive, got {sample_interval_s}')
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     phases_dir = output / 'phases'
@@ -75,10 +78,12 @@ def run_sweep(dataset, trace_name, output, gpu_ids, rates, *, warmup_s=15, measu
     sample_file = output / 'capacity_samples_live.jsonl'
     sample_file.touch()
     old_environment = {key: os.environ.get(key) for key in
-                       ('SLORA_CAPACITY_SAMPLES', 'SLORA_PERFORMANCE_RUN_ID',
+                       ('SLORA_CAPACITY_SAMPLES', 'SLORA_CAPACITY_SAMPLE_INTERVAL_S',
+                        'SLORA_PERFORMANCE_RUN_ID',
                         'SLORA_REAL_MODEL', 'SLORA_REAL_ADAPTER_DIRS',
                         'SLORA_REPLAY_BATCH_MAX_TOKENS', 'SLORA_CPU_ADAPTER_CACHE')}
     os.environ['SLORA_CAPACITY_SAMPLES'] = str(sample_file)
+    os.environ['SLORA_CAPACITY_SAMPLE_INTERVAL_S'] = str(sample_interval_s)
     os.environ['SLORA_PERFORMANCE_RUN_ID'] = 'capacity-sweep-' + output.name
     os.environ['SLORA_CPU_ADAPTER_CACHE'] = '1' if cpu_adapter_cache else '0'
     manifest = json.loads((Path(dataset) / 'dataset_manifest.json').read_text())
@@ -151,10 +156,12 @@ def main(argv=None):
     parser.add_argument('--w1', type=float, default=1.)
     parser.add_argument('--w2', type=float, default=.4)
     parser.add_argument('--num-token', type=int, default=15000)
+    parser.add_argument('--sample-interval-seconds', type=float, default=0.5)
     args = parser.parse_args(argv)
     run_sweep(args.dataset, args.trace, args.output, args.gpu_ids, args.rates,
               warmup_s=args.warmup_seconds, measure_s=args.measure_seconds,
-              beta=args.beta, w1=args.w1, w2=args.w2, num_token=args.num_token)
+              beta=args.beta, w1=args.w1, w2=args.w2, num_token=args.num_token,
+              sample_interval_s=args.sample_interval_seconds)
 
 
 if __name__ == '__main__':
