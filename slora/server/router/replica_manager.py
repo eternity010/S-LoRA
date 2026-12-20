@@ -20,10 +20,11 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 
 PROTOCOL = 'conflict-replication-v1'
-REPLICATION_MODES = ('off', 'conflict')
+REPLICATION_MODES = ('off', 'conflict', 'popularity')
 
 # 6.6 finalized default parameters
 DEFAULT_WINDOW_S = 4.0
+DEFAULT_POPULARITY_MIN_COUNT = 4  # 1.0 req/s in 4.0s sliding window (QPS popularity baseline)
 DEFAULT_COMPUTE_DEADBAND = 0.4
 DEFAULT_MEM_CONFLICT_WEIGHT = 1.0
 DEFAULT_MIN_CONFLICT_COUNT = 2
@@ -124,6 +125,7 @@ class ConflictReplicaController:
         max_replica_lora_ratio: float = DEFAULT_MAX_REPLICA_LORA_RATIO,
         protection_sec: float = DEFAULT_PROTECTION_SEC,
         inflight_timeout_s: float = DEFAULT_INFLIGHT_TIMEOUT_S,
+        popularity_min_count: int = DEFAULT_POPULARITY_MIN_COUNT,
     ):
         validate_replication_mode(mode)
         if mode == 'off':
@@ -155,6 +157,8 @@ class ConflictReplicaController:
             raise ValueError(f'Invalid max_replica_lora_ratio: {max_replica_lora_ratio}')
         if protection_sec < 0:
             raise ValueError(f'Invalid protection_sec: {protection_sec}')
+        if popularity_min_count < 1:
+            raise ValueError(f'Invalid popularity_min_count: {popularity_min_count}')
 
         self.mode = mode
         self.num_workers = int(num_workers)
@@ -188,6 +192,7 @@ class ConflictReplicaController:
         self.max_replica_lora_ratio = float(max_replica_lora_ratio)
         self.protection_sec = float(protection_sec)
         self.inflight_timeout_s = float(inflight_timeout_s)
+        self.popularity_min_count = int(popularity_min_count)
 
         self.reset_stats()
 
@@ -211,6 +216,7 @@ class ConflictReplicaController:
 
     def reset_stats(self) -> None:
         self._conflicts: Dict[Tuple[str, int], deque] = {}
+        self._arrivals: Dict[str, deque] = {}
         self._cooldown_until: Dict[Tuple[str, int], float] = {}
         self._adapter_rwpt_ema: Dict[str, float] = {}
         self._inflight_preloads: Dict[Tuple[str, int], float] = {}
@@ -231,7 +237,7 @@ class ConflictReplicaController:
         self.inflight_expired_count = 0
 
     def get_stats(self) -> dict:
-        return {
+        stats = {
             'protocol': PROTOCOL,
             'mode': self.mode,
             'window_s': self.window_s,
@@ -261,6 +267,10 @@ class ConflictReplicaController:
             'skip_reasons': dict(self.skip_reasons),
             'inflight_expired_count': self.inflight_expired_count,
         }
+        if self.mode == 'popularity':
+            stats['popularity_min_count'] = self.popularity_min_count
+            stats['popularity_qps_threshold'] = self.popularity_min_count / self.window_s
+        return stats
 
     def _get_rank(self, adapter_dir: str) -> int:
         rank = self.lora_ranks.get(adapter_dir)
@@ -461,6 +471,163 @@ class ConflictReplicaController:
             'rank': rank,
         }, None
 
+    def _record_popularity_decision(
+        self,
+        *,
+        adapter_dir: str,
+        worker_states: dict,
+        adapter_to_workers: dict,
+        now: float,
+    ) -> Optional[dict]:
+        """Naive QPS/popularity-driven replication baseline (controlled ablation vs 'conflict').
+
+        Shares the exact same 4.0s sliding window, 3.0s cooldown, 8.0s protection,
+        max_replicas=2, max_lora_ratio, max_replica_lora_ratio=0.35, and 2.2ms async
+        Worker preload primitive, while stripping out the 3 conflict-replication innovations:
+        1) Triggers purely on raw request frequency (>= popularity_min_count in window_s),
+           ignoring routing load conflict and Layer 2 memory-guard blocks;
+        2) Ranks candidates strictly by raw arrival count (rank- and RWPT-agnostic);
+        3) Places onto the lowest-load uncached GPU without KV-headroom gating
+           (kv_headroom_cells=0), without 4s hot-singleton protection (0.0), and
+           without cross-GPU redundancy eviction hints.
+        """
+        cutoff = now - self.window_s
+        arr = self._arrivals.get(adapter_dir)
+        if arr is None:
+            arr = deque()
+            self._arrivals[adapter_dir] = arr
+        arr.append(now)
+
+        best_per_adapter: Dict[str, dict] = {}
+        for cand_ad in list(self._arrivals.keys()):
+            win = self._arrivals[cand_ad]
+            while win and win[0] < cutoff:
+                win.popleft()
+            if not win:
+                del self._arrivals[cand_ad]
+                continue
+
+            count = len(win)
+            if count < self.popularity_min_count:
+                continue
+
+            cand_cached = set(adapter_to_workers.get(cand_ad, set()))
+            cand_inflight = {w for (a, w) in self._inflight_preloads if a == cand_ad}
+            if len(cand_cached) == 0 or len(cand_cached | cand_inflight) >= self.max_replicas:
+                continue
+
+            rank = self._get_rank(cand_ad)
+            adapter_cells = 4 * rank
+            latest_ts = win[-1]
+
+            for target_wid, target_state in worker_states.items():
+                if target_wid in cand_cached or (cand_ad, target_wid) in self._inflight_preloads:
+                    continue
+                if now < self._cooldown_until.get((cand_ad, target_wid), 0.0):
+                    continue
+
+                self.triggered_candidates += 1
+
+                if not getattr(target_state, 'is_healthy', True):
+                    self.skip_reasons['target_unhealthy'] += 1
+                    continue
+                if not getattr(target_state, 'cache_state_valid', True):
+                    self.skip_reasons['target_unknown_cache'] += 1
+                    continue
+                if target_state.has_adapter(cand_ad):
+                    self.skip_reasons['already_resident'] += 1
+                    continue
+                report_time = float(getattr(target_state, 'worker_report_time', 0.0) or 0.0)
+                if report_time > 0.0:
+                    age = now - report_time
+                    if age < 0.0 or age > self.max_report_age_s:
+                        self.skip_reasons['stale_report'] += 1
+                        continue
+
+                snap = getattr(target_state, 'resource_snapshot', None)
+                max_protected_replica_cells: Optional[int] = None
+                if snap is not None and snap.get('valid'):
+                    total_cells = int(snap['total_cells'])
+                    max_lora_cells = (
+                        int(total_cells * self.max_lora_ratio)
+                        if self.max_lora_ratio is not None
+                        else total_cells
+                    )
+                    if adapter_cells > max_lora_cells:
+                        self.skip_reasons['exceeds_lora_budget'] += 1
+                        continue
+                    max_protected_replica_cells = int(max_lora_cells * self.max_replica_lora_ratio)
+                    used_protected_cells = sum(
+                        cells
+                        for _ad, (exp, cells) in self._protected_replicas[target_wid].items()
+                        if exp > now
+                    )
+                    if used_protected_cells + adapter_cells > max_protected_replica_cells:
+                        self.skip_reasons['replica_budget_full'] += 1
+                        continue
+
+                target_load = self._worker_total_load(target_state)
+                candidate = {
+                    'adapter_dir': cand_ad,
+                    'worker_id': target_wid,
+                    'count': count,
+                    'latest_ts': latest_ts,
+                    'target_load': target_load,
+                    'rank': rank,
+                    'adapter_cells': adapter_cells,
+                    'max_protected_replica_cells': max_protected_replica_cells,
+                }
+                existing = best_per_adapter.get(cand_ad)
+                if existing is None or (
+                    -candidate['target_load'], -candidate['worker_id']
+                ) > (
+                    -existing['target_load'], -existing['worker_id']
+                ):
+                    best_per_adapter[cand_ad] = candidate
+
+        if not best_per_adapter:
+            return None
+
+        winner = max(
+            best_per_adapter.values(),
+            key=lambda c: (c['count'], c['latest_ts'], -c['target_load'], -c['worker_id']),
+        )
+        win_ad = winner['adapter_dir']
+        win_wid = winner['worker_id']
+        win_key = (win_ad, win_wid)
+
+        self._inflight_preloads[win_key] = now
+        self._protected_replicas[win_wid][win_ad] = (
+            now + self.protection_sec,
+            winner['adapter_cells'],
+        )
+        self._cooldown_until[win_key] = now + self.cooldown_s
+        self._arrivals.pop(win_ad, None)
+
+        self.dispatched_preloads += 1
+        self.dispatched_by_rank[winner['rank']] += 1
+        self.dispatched_by_worker[win_wid] += 1
+
+        return {
+            'worker_id': win_wid,
+            'adapter_dir': win_ad,
+            'protection_sec': self.protection_sec,
+            'redundant_adapters': None,
+            'max_lora_ratio': self.max_lora_ratio,
+            'kv_headroom_cells': 0,
+            'max_protected_replica_cells': winner['max_protected_replica_cells'],
+            'allow_non_redundant_eviction': True,
+            'singleton_min_idle_sec': 0.0,
+            'priority': float(winner['count']),
+            'health': max(0.0, 1.0 - winner['target_load']),
+            'target_score': -winner['target_load'],
+            'zero_singleton_loss': False,
+            'window_count': winner['count'],
+            'window_score': float(winner['count']),
+            'has_mem_conflict': False,
+            'rank': winner['rank'],
+        }
+
     def record_routing_decision(
         self,
         *,
@@ -480,6 +647,14 @@ class ConflictReplicaController:
 
         if not adapter_dir or self.num_workers < 2:
             return None
+
+        if self.mode == 'popularity':
+            return self._record_popularity_decision(
+                adapter_dir=adapter_dir,
+                worker_states=worker_states,
+                adapter_to_workers=adapter_to_workers,
+                now=now,
+            )
 
         # Update adapter online average RWPT (zero magic fallback)
         req_rwpt = max(0.0, float(request_rwpt or 0.0))

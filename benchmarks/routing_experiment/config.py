@@ -47,7 +47,7 @@ class ExperimentConfig:
     load_metric: str = "rwpt"  # queue_length | token_count[_active] | rwpt[_active]
     profiled_rank_beta: float = 0.00845  # Offline-profiled rank-cost coefficient
     resource_routing_mode: str = "off"  # off | guard | tiered
-    replication_mode: str = "off"  # off | conflict
+    replication_mode: str = "off"  # off | conflict | popularity
     
     # Hot adapter replication
     enable_replication: bool = False  # 是否启用主动复制
@@ -134,7 +134,7 @@ class ExperimentConfig:
             raise ValueError(f"Invalid resource_routing_mode: {self.resource_routing_mode}")
         if self.resource_routing_mode != "off" and self.routing_strategy != "adapter-aware":
             raise ValueError("resource_routing_mode requires routing_strategy='adapter-aware'")
-        if self.replication_mode not in ("off", "conflict"):
+        if self.replication_mode not in ("off", "conflict", "popularity"):
             raise ValueError(f"Invalid replication_mode: {self.replication_mode}")
         if self.replication_mode != "off" and self.routing_strategy != "adapter-aware":
             raise ValueError("replication_mode requires routing_strategy='adapter-aware'")

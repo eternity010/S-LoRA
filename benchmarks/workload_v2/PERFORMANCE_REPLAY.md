@@ -84,7 +84,7 @@ beta/w2 是候选配置，不自动搜索，也不声称最优。
 
 - `--routing-capacity <float>`：显式传入单卡标定算力容量（L40 + LLaMA-2-7B 标定值 `8993.4`，见 [CAPACITY_CALIBRATION.md](CAPACITY_CALIBRATION.md)）；
 - `--resource-routing-mode {off,guard}`（默认 `off`）：启用 Layer 2 保亲和统一显存池准入护栏；启用后顶层 `summary.json` 自动记录 `resource_routing` 遥测块（`comparable_coverage`、`same_cache_switches`、`cache_break_switches`、`blocked_cache_breaks` 等）；
-- `--replication-mode {off,legacy,conflict}`（默认 `off`）：启用 Layer 3 动态副本机制（`conflict` 为冲突驱动预算感知终版，默认 `kv_headroom=2048` / Worker 滞回 `1024`、`window=4.0s`、`protection=8.0s`；`legacy` 为按热度对照基线）；启用后顶层 `summary.json` 自动记录 `replication` 与 `worker_preload_stats` 遥测块。
+- `--replication-mode {off,conflict,popularity}`（默认 `off`）：启用 Layer 3 动态副本机制（`conflict` 为冲突驱动预算感知终版，默认 `kv_headroom=2048` / Worker 滞回 `1024`、`window=4.0s`、`protection=8.0s`；`popularity` 为纯 QPS 热度复制对照基线，4s 窗口 `>= 4` 次即按 QPS 排序复制且无 KV 余量门控/4s 孤本护盾）；启用后顶层 `summary.json` 自动记录 `replication` 与 `worker_preload_stats` 遥测块。
 
 完整三层推荐命令示例（正式双 L40 配置）：
 

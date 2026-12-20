@@ -69,10 +69,10 @@ if __name__ == "__main__":
                         choices=["off", "guard", "tiered"],
                         help="Unified memory-pool admission-risk routing mode: 'off' (default), 'guard', or 'tiered'")
     
-    # 第 3 层：冲突驱动 LoRA 动态多副本参数
+    # 第 3 层：动态 LoRA 多副本参数
     parser.add_argument("--replication-mode", type=str, default="off",
-                        choices=["off", "conflict"],
-                        help="Dynamic LoRA replication mode: 'off' (default) or 'conflict'")
+                        choices=["off", "conflict", "popularity"],
+                        help="Dynamic LoRA replication mode: 'off' (default), 'conflict', or 'popularity' (QPS baseline)")
     parser.add_argument("--enable-replication", action="store_true",
                         help="向后兼容开关：等价于 --replication-mode conflict (默认: 禁用)")
     parser.add_argument("--cooldown-sec", type=float, default=3.0,

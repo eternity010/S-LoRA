@@ -53,7 +53,7 @@ def prepare_plan(dataset, trace_name, gpu_ids='0,1', *, routing_strategy='adapte
             f'Invalid resource_routing_mode: {resource_routing_mode}')
     require(resource_routing_mode == 'off' or routing_strategy == 'adapter-aware',
             'resource_routing_mode requires routing_strategy="adapter-aware"')
-    require(replication_mode in ('off', 'conflict'),
+    require(replication_mode in ('off', 'conflict', 'popularity'),
             f'Invalid replication_mode: {replication_mode}')
     require(replication_mode == 'off' or routing_strategy == 'adapter-aware',
             'replication_mode requires routing_strategy="adapter-aware"')
@@ -371,8 +371,8 @@ def main(argv=None):
                         help='Calibrated RWPT pressure capacity; legacy default uses batch_max_tokens')
     parser.add_argument('--resource-routing-mode', choices=('off', 'guard', 'tiered'), default='off',
                         help='Production unified-pool admission-risk routing mode (default: off)')
-    parser.add_argument('--replication-mode', choices=('off', 'conflict'), default='off',
-                        help='Production conflict-driven dynamic LoRA replication mode (default: off)')
+    parser.add_argument('--replication-mode', choices=('off', 'conflict', 'popularity'), default='off',
+                        help='Production dynamic LoRA replication mode: off (default), conflict, or popularity (QPS baseline)')
     parser.add_argument('--cpu-adapter-cache', action='store_true',
                         help='Experimental CPU weight preparation reuse; default off, falls back on cache errors')
     mode = parser.add_mutually_exclusive_group(required=True)

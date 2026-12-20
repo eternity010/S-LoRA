@@ -732,3 +732,113 @@ def test_polish_cross_adapter_risk_isolation_and_2s_inflight_recovery():
     assert ctl.inflight_expired_count == 1
 
 
+def test_popularity_baseline_triggers_on_raw_qps_without_conflict_or_kv_gate():
+    """Verify --replication-mode popularity triggers purely on QPS without conflict/KV/singleton guards."""
+    validate_replication_mode('popularity', 'adapter-aware')
+    ctl = ConflictReplicaController(
+        num_workers=2, mode='popularity', routing_capacity=C, w1=1.0, w2=0.4,
+        max_lora_ratio=0.2, lora_ranks={'hot_r128': 128, 'hot_r16': 16},
+        window_s=4.0, popularity_min_count=4, cooldown_s=3.0, protection_sec=8.0,
+    )
+    t0 = 700.0
+    # Zero load gap AND tight KV on Worker 1 (kv_headroom < 2048) — conflict mode would NEVER trigger here,
+    # while QPS popularity baseline MUST trigger on the 4th arrival in 4.0s!
+    s0 = make_worker_state(
+        0, cached_adapters={'hot_r128'}, active_rwpt=0.0, report_time=t0,
+        snapshot=make_snapshot(resident_adapter_cells={'hot_r128': 512}, kv_live_cells=2000),
+    )
+    s1_kv_tight = make_worker_state(
+        1, cached_adapters=set(), active_rwpt=0.0, report_time=t0,
+        snapshot=make_snapshot(kv_live_cells=13500),  # headroom ~ 1500 - 512 = 988 < 2048
+    )
+    a2w = {'hot_r128': {0}}
+
+    for k in range(3):
+        s0.worker_report_time = s1_kv_tight.worker_report_time = t0 + 0.1 * k
+        act = ctl.record_routing_decision(
+            adapter_dir='hot_r128', request_rwpt=2500.0, selected_worker=0,
+            worker_states={0: s0, 1: s1_kv_tight}, adapter_to_workers=a2w,
+            now=t0 + 0.1 * k,
+        )
+        assert act is None
+
+    t_trig = t0 + 0.3
+    s0.worker_report_time = s1_kv_tight.worker_report_time = t_trig
+    act = ctl.record_routing_decision(
+        adapter_dir='hot_r128', request_rwpt=2500.0, selected_worker=0,
+        worker_states={0: s0, 1: s1_kv_tight}, adapter_to_workers=a2w,
+        now=t_trig,
+    )
+    assert act is not None
+    assert act['adapter_dir'] == 'hot_r128'
+    assert act['worker_id'] == 1
+    assert act['kv_headroom_cells'] == 0
+    assert act['singleton_min_idle_sec'] == 0.0
+    assert act['redundant_adapters'] is None
+    assert act['protection_sec'] == 8.0
+    stats = ctl.get_stats()
+    assert stats['mode'] == 'popularity'
+    assert stats['popularity_min_count'] == 4
+    assert stats['popularity_qps_threshold'] == pytest.approx(1.0)
+    assert stats['dispatched_preloads'] == 1
+    assert stats['dispatched_by_rank'] == {'128': 1}
+
+
+def test_popularity_baseline_config_and_rank_agnostic_qps_ranking():
+    """Verify ExperimentConfig, mode validation, and rank-agnostic QPS ranking for popularity mode."""
+    cfg = ExperimentConfig(
+        routing_strategy='adapter-aware',
+        alpha=1.0,
+        req_rate=5.0,
+        duration=200,
+        num_adapters=100,
+        num_workers=2,
+        gpu_ids='0,1',
+        num_token=15000,
+        load_metric='rwpt_active',
+        routing_capacity=C,
+        resource_routing_mode='guard',
+        replication_mode='popularity',
+    )
+    cfg.validate()
+    srv_args = cfg.to_server_args()
+    assert '--replication-mode' in srv_args
+    assert srv_args[srv_args.index('--replication-mode') + 1] == 'popularity'
+    with pytest.raises(ValueError, match='adapter-aware'):
+        validate_replication_mode('popularity', 'round-robin')
+
+    # Rank-agnostic QPS ranking: r16 with 5 arrivals in 4s must beat r128 with 4 arrivals
+    ctl = ConflictReplicaController(
+        num_workers=2, mode='popularity', routing_capacity=C, w1=1.0, w2=0.4,
+        max_lora_ratio=0.2, lora_ranks={'hot_r128': 128, 'hot_r16': 16},
+        window_s=4.0, popularity_min_count=4,
+    )
+    t0 = 800.0
+    s0 = make_worker_state(0, cached_adapters={'hot_r128', 'hot_r16'}, report_time=t0, snapshot=make_snapshot())
+    s1_unhealthy = make_worker_state(1, cached_adapters=set(), report_time=t0, healthy=False, snapshot=make_snapshot())
+    a2w = {'hot_r128': {0}, 'hot_r16': {0}}
+    for k in range(4):
+        ctl.record_routing_decision(
+            adapter_dir='hot_r128', request_rwpt=2500.0, selected_worker=0,
+            worker_states={0: s0, 1: s1_unhealthy}, adapter_to_workers=a2w, now=t0 + 0.05 * k,
+        )
+    for k in range(4):
+        ctl.record_routing_decision(
+            adapter_dir='hot_r16', request_rwpt=500.0, selected_worker=0,
+            worker_states={0: s0, 1: s1_unhealthy}, adapter_to_workers=a2w, now=t0 + 0.3 + 0.05 * k,
+        )
+    # Now Worker 1 becomes healthy on the 5th arrival of hot_r16 -> raw QPS picks hot_r16 (5 > 4)
+    t1 = t0 + 0.6
+    s0.worker_report_time = t1
+    s1_ok = make_worker_state(1, cached_adapters=set(), report_time=t1, snapshot=make_snapshot())
+    act = ctl.record_routing_decision(
+        adapter_dir='hot_r16', request_rwpt=500.0, selected_worker=0,
+        worker_states={0: s0, 1: s1_ok}, adapter_to_workers=a2w, now=t1,
+    )
+    assert act is not None
+    assert act['adapter_dir'] == 'hot_r16'
+    assert act['window_count'] == 5
+
+
+
+
