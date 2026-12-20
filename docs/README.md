@@ -1,18 +1,19 @@
 # RankFlow / S-LoRA 文档总入口
 
-> **更新日期**：2026-12-19  
-> **当前系统基线**：分支 `scheduler-opt`（同构多卡 L40，LLaMA-2-7B + 100 混合 Rank-16/64/128 LoRA）。  
-> **三层协同架构**：
+> **更新日期**：2026-12-20  
+> **当前系统基线**：分支 `scheduler-opt`（第一部分：同构多卡 L40，LLaMA-2-7B + 100 混合 Rank-16/64/128 LoRA；第二部分：跨代异构 GPU 多节点集群 `L40 + 3090 [+ 可选 4090]` 已启动）。  
+> **三层协同架构（第一部分，已定稿）**：
 > 1. **Layer 1（异构算力感知路由）**：`RWPT-Active`（$\beta = 0.00954$，$C = 8993.4$，$w_1 = 1.0, w_2 = 0.4$）；
 > 2. **Layer 2（保亲和统一显存池准入护栏）**：`--resource-routing-mode guard`（按 `retain_deficit` 防单卡显存死锁、拦截浅层破缓存）；
 > 3. **Layer 3（冲突驱动预算感知动态副本）**：`--replication-mode conflict`（4s 统一冲突账本 + 亚线性显存惩罚选人 + `2048/1024` KV 滞回 + 4s 热孤本护盾 + 8s 短保护期）。
 
 ---
 
-## 一、论文核心四件套（写论文最常查阅）
+## 一、论文核心五件套（写论文最常查阅）
 
 | 文档 | 状态 | 核心内容 |
 | :--- | :---: | :--- |
+| **[heterogeneous-gpu-lora-serving.md](research/heterogeneous-gpu-lora-serving.md)** | **第二部分选题与设计基线** | **大论文第二部分正式选题提纲与架构设计**（另含精排 [PDF](research/heterogeneous-gpu-lora-serving.pdf) / [DOCX](research/heterogeneous-gpu-lora-serving.docx)）：跨代异构多节点（`1×L40 + 1/2/3×3090` 基本盘，可选扩展 `4090` 三级异构）+ 1 Gbps 物理排雷、2024–2026 文献空白、3090 全套实证（Step 0 + 实验 A 甜点/连坐拖垮 + 实验 C `18.5k` 显存上限 / `H_KV` 拐点 / `2×3090 DP` 扩展与 Decode 盲区）、纯 DP 架构、非对称路由与分层驻留设计、5 组基线与路线 |
 | **[HETERO_RANK_BURST.md](../benchmarks/workload_v2/HETERO_RANK_BURST.md)** | **当前有效（主力数据）** | **三层正式消融与实证总表**：`hetero_rank_burst_200s`（`seed 2027` 完整五组 + GPU `0,2` 收口对照 + `seed 2028` 跨种子验证）、“KV 磁铁队头阻塞”反证消融、`w02 / 8 RPS` 同日同卡稳态三组对照及全部复现命令 |
 | **[DATASETS_CATALOG.md](../benchmarks/workload_v2/DATASETS_CATALOG.md)** | **当前有效（实验设置）** | **论文数据集总手册**：两套核心主集（`release1` 81 条稳态矩阵、`hetero_rank_burst_200s` 反混淆突发集）的溯源 SHA-256、时间窗口分位数、Rank 分布配额、三随机种子核验、历史探索集归档及论文披露清单 |
 | **[routing-coupled-lora-replication.md](research/routing-coupled-lora-replication.md)** | **当前有效（第 6 节为终版）** | **Layer 3 设计规范**：MoE 副本文献调研、创新点边界、第 6 节定稿算法与全部默认超参表（`window=4s`, `deadband=0.4`, `alpha=0.5`, `kv_headroom=2048/1024`, `singleton_min_idle=4s`, `protection=8s`） |
