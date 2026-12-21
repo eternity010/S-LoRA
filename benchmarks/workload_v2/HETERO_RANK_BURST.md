@@ -228,3 +228,79 @@ env -u CUDA_VISIBLE_DEVICES TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSF
     --resource-routing-mode guard --replication-mode conflict --num-token 15000 \
     --output-dir "$OUT_ROOT/rankflow_guard_conflict"
 ```
+
+---
+
+## 6. 跨硬件架构与 3 卡扩展性泛化验证（`3×RTX 3090`，零改代码，2026-12-20 ~ 12-21）
+
+为验证第一章三层协同调度架构在不同 GPU 架构（Ada Lovelace `48 GB L40` → Ampere `24 GB RTX 3090`）以及更高并行规模（`2 Worker → 3 Worker`）下的泛化能力与可扩展性，我们在干净独占的 **`3×RTX 3090`（GPUs `1,2,3`，提交 `7a106bf`，`tracked_worktree_dirty=false`）** 上完成了 **突发（Burst）+ 稳态（Steady）共 6/6 组正式对照实验**。
+
+### 6.1 零代码修改与算力等比配置说明
+
+- **零改代码、零超参重调**：除离线标定得到的 3090 硬件物理参数（$\beta_{3090} = 0.00798$，$C_{3090} = 13859.0$，见 `docs/research/heterogeneous-gpu-lora-serving.md`）外，路由权重（$w_1=1.0, w_2=0.4$）、统一显存池规模（`num_token=15000, max_lora_ratio=0.2`）、Guard 护栏阈值及 Layer 3 冲突复制全部超参（含 `max_replicas=2`，在 3 Worker 下允许热点扩展至最多 2 个副本）均与 L40 终版**一字不差**。
+- **负载配比**：
+  - **突发场景（Burst）**：单卡 RTX 3090 实测有效吞吐约为 L40 的 `0.5×`，因此 `3×3090` 总算力约为 `2×L40` 的 `0.75×`（`(3×0.5)/(2×1.0)`）。将 `hetero_rank_burst_200s`（`seed 2027`）的 `req_time` 按精确比例 `4/3` 线性拉长（`5.0 RPS / 200s → 3.75 RPS / 266.67s`，单卡 `1.25 RPS`，突发峰值 `6.0 RPS = 2.0 RPS/卡`，1000 条请求的 prompt/output/rank/突发波次结构 100% 保持不变，通过 `performance_replay --dry-run` 完整 SHA-256 校验）；
+  - **稳态场景（Steady）**：直接使用未改动的官方主集 `azure_llama2_v2_release1` 中的 `w02_seed2027_production_reference_6rps.jsonl`（`6.0 RPS = 2.0 RPS/卡`，精准落在单卡 3090 稳态拐点，`1440` 请求 / `240s`）。
+- **环境洁净度**：6 组实验全部通过 `performance_result=true`（Burst `1000/1000`、Steady `1440/1440`，零失败），80 核宿主机 `load average` 为 `0.53–7.38`，三卡 `[Profiler]` 基速高度一致（Prefill `247.3–254.5 us/tok`，Decode `21.29–22.78 ms/step`），客户端发包延迟 `send_delay P99 ≤ 4.37 ms`。
+
+### 6.2 突发场景 3 卡三组正式对照（`Burst 3.75 RPS`, `seed 2027`, GPUs `1,2,3`）
+
+- 证据目录（已同步回 L40）：`/home/hzheng/rankflow-results/runs/formal-3x3090-burst-seed2027-3p75rps-gpu123/{tc,rankflow_guard,rankflow_guard_conflict_r2}`。
+
+| 策略组（`3×RTX 3090`, GPUs `1,2,3`） | `run_id` | **Cache Hit** | **Avg TTFT** | **P90 TTFT** | **P95 TTFT** | **P99 TTFT** | **Avg / P90 / P99 Lat** | `specialist_r128` P90 / P99 TTFT | `phase=burst` P90 / P99 TTFT | 3 卡请求分布 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`TC`** (`token_count`) | `run-503d7dc2...` | `58.50%` (`585`) | `1.321s` | `2.584s` | `6.609s` | `11.353s` | `4.460 / 13.809 / 20.740s` | `8.153s / 13.539s` | `5.727s / 12.727s` | `385 : 288 : 327` |
+| **`RF + Guard`** (L1+L2) | `run-fe87b014...` | `53.30%` (`533`) | `1.091s` (`-17.4%`) | `2.248s` (`-13.0%`) | `4.148s` (`-37.2%`) | `7.782s` (`-31.5%`) | `4.250 / 13.012 / 16.883s` | `5.655s / 8.950s` | `3.211s / 8.176s` | `353 : 408 : 239` |
+| **`RF + Guard + Conflict`** (L1+L2+L3) | `run-1d85c112...` | `52.50%` (`525`) | **`0.960s`** (`-27.3%`) | **`2.018s`** (`-21.9%`) | **`2.908s`** (`-56.0%`) | **`5.868s`** (`-48.3%`) | **`4.037 / 11.883 / 16.416s`** (`-20.8%` P99) | **`3.364s (-58.7%) / 7.072s (-47.8%)`** | **`2.659s (-53.6%) / 6.377s (-49.9%)`** | `303 : 451 : 246` |
+
+- **核心结论与如实权衡**：
+  - **三层全指标严格单调递增**：全局 TTFT（Avg/P90/P95/P99）和全局 E2E 延迟（Avg/P90/P95/P99）在 `TC → RF+Guard → RF+Guard+Conflict` 上**无任何倒挂**；相对 `RF+Guard`，Layer 3 单独再将全局 TTFT P95 / P99 压低 **`-29.9% / -24.6%`**，将 `specialist_r128` P90 TTFT 再砍 **`-40.5%`**（`5.655s → 3.364s`），并将恢复期 `phase=recovery` P99 TTFT 从 `TC` 的 `8.798s` 压降至 **`2.850s`（`-67.6%`）**；
+  - **3 卡下 Layer 3 零单副本误逐**：全程派发 **`8/8`（100%）** 异步预加载全部命中高秩 **`r128`**（W0: 4, W1: 2, W2: 2，加载耗时 `3.84–4.87 ms`），`dispatched_zero_singleton_loss = 8/8`（仅淘汰 2 个冗余副本），同时将 Guard 紧急破缓存次数从 `9 → 4` 次；
+  - **可复现性佐证**：此前同卡 `r1` 跑次（`rankflow_guard_conflict`，因客户端/uvicorn Keep-Alive 5s 竞态偶发 2 条 `ServerDisconnectedError` 被严格质检标为 `998/1000 degraded`，未采纳进正式表）呈现高度一致的收益量级（TTFT Avg `1.016s`, P95 `3.129s`, `r128` P90 `3.423s`），证明 `r2` 并非偶发波动；
+  - **如实标注的局部权衡**：同窗长 prompt 短输出类 `extraction_r16` 的 TTFT P90 从 `TC` 的 `1.590s` 略升至 `2.414s`（因 `RWPT` 纠正了 `TC` 过度偏袒低秩长 prompt 而饿死 `r128` 的倾斜），但其极端长尾 `extraction_r16` TTFT P99 仍较 `TC` 下降 **`-29.7%`**（`8.256s → 5.800s`），端到端 P99 延迟下降 **`-23.0%`**（`9.263s → 7.132s`）。
+
+### 6.3 稳态场景 3 卡三组正式对照（`Steady w02_6rps`, `seed 2027`, GPUs `1,2,3`）
+
+- 证据目录（已同步回 L40）：`/home/hzheng/rankflow-results/runs/formal-3x3090-steady-w02-6rps-gpu123/{tc,rankflow_guard,rankflow_guard_conflict}`。
+
+| 策略组（`3×RTX 3090`, `w02 / 6 RPS`） | `run_id` | **Cache Hit** | **Avg TTFT** | **P90 TTFT** | **P95 TTFT** | **P99 TTFT** | **Avg / P90 / P95 / P99 Lat** | **吞吐量**（排空时长） | 3 卡分布（极差） |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`TC`** (`token_count`) | `run-62d735b3...` | `56.67%` (`816`) | `0.639s` | `1.140s` | `1.377s` | `2.193s` | `3.960 / 8.165 / 11.098 / 20.217s` | `5.853 rps` (`246.02s`) | `463 : 535 : 442` (`93`) |
+| **`RF + Guard`** (L1+L2) | `run-54b6945b...` | `56.04%` (`807`) | **`0.638s`** | `1.127s` (`-1.1%`) | `1.352s` (`-1.8%`) | `1.744s` (`-20.5%`) | `3.779 / `**`7.488`**` / 10.414 / `**`17.780s`** | `5.871 rps` (`245.29s`) | `513 : 462 : 465` (`51`) |
+| **`RF + Guard + Conflict`** (L1+L2+L3) | `run-2e2a6f95...` | `55.69%` (`802`) | `0.645s` (`+0.9%`) | **`1.112s`** (`-2.5%`) | **`1.300s`** (`-5.6%`) | **`1.738s`** (`-20.8%`) | **`3.742`**` / 7.871 / `**`9.948`**` / 19.215s` | **`5.911 rps`** (`243.63s`, `+1.0%`) | **`502 : 473 : 465`** (**`37`**) |
+
+- **核心结论**：
+  - **稳态零退化 + 尾延迟收口**：在 `6.0 RPS` 稳态拐点下，`TC` 在后段窗口（`160–240s`）TTFT P99 爬升至 `2.877s`，而 `RF+Guard` 与 `RF+Guard+Conflict` 将全量 TTFT P99 稳定压低 **`-20.5% / -20.8%`**（`2.193s → 1.744s / 1.738s`），`r16 / r64` P99 TTFT 分别再降 **`-41.7% / -30.9%`**；同时完整三层获得最高吞吐（`5.911 rps`）、最快排空（`243.63s`）、最低平均与 P95 端到端延迟（`-5.5% / -10.4%`）以及最均衡的 3 卡分配（极差由 `93` 缩至 `37`）；（如实标注：`E2E P90/P99` 上 `RF+Guard` 略优于 `Conflict`，但二者均显著优于 `TC`。）
+  - **稳态防抖动机制生效**：Layer 3 在 240s 内仅温和派发 `9` 次预加载（`6` 次成功，耗时 `2.15–2.37 ms`；`3` 次被 Worker 1 的 `insufficient_evictable_lora_cells` 优雅拒载保护既有缓存；`4` 次被 Router 侧 `insufficient_kv_headroom` 拦截），缓存命中率仅波动 `-0.98 pp`，彻底排除稳态过度复制风险。
+
+### 6.4 跨代硬件零调参的系统边界洞察（衔接第二部分异构研究）
+
+本次在 `RTX 3090` 上**一字不改代码**的跨代迁移实测，还暴露出一个极具论文价值的真实系统边界：
+- **遥测新鲜度阈值 `max_report_age_s = 0.5s` 的跨代失配**：在 `L40`（Prefill `~111 us/tok`）上，突发大 Prefill 批次耗时约 `0.3–0.4s`，Guard 的 `stale_report` 回退率仅 **`0–0.2%`**；而在 Prefill 慢 **`2.1×`** 的 `RTX 3090`（`~250 us/tok`）上，突发/高并发大 Prefill 批次耗时经常超过 `0.5s`，导致 Worker 在单步执行完毕前未能上报新心跳，使 Guard 在 Burst 触发 `11.9–16.9%`（`119–169/1000`）、Steady 触发 `15.6–16.0%`（`224–230/1440`）次 `stale_report` 回退至基础 RWPT。
+- **双重启示**：① 即便在 `12–17%` 高峰决策被 `0.5s` 阈值短暂屏蔽的情况下，三层架构仍能在 `3×3090` 上打出全局 TTFT P95 `-56.0%`、稳态 TTFT P99 `-20.8%` 的显著收益，充分印证了整体机制的鲁棒性；② 同时也以实测数据直接证明了“同构快卡写死的固定时间阈值无法无损覆盖跨代慢卡”，自然引出大论文第二部分**跨代异构集群（L40 + 3090）必须采用硬件算力感知的遥测与调度建模**（见 [`docs/research/heterogeneous-gpu-lora-serving.md`](../../docs/research/heterogeneous-gpu-lora-serving.md)）。
+
+### 6.5 `3×RTX 3090` 复现命令
+
+```bash
+# 在 3090 节点（路径本地化数据集：/home/hzheng/rankflow-results/datasets_3090）
+# 1) Burst 3.75 RPS (3×3090, GPUs 1,2,3)
+DATASET=/home/hzheng/rankflow-results/datasets_3090/azure_llama2_v2_hetero_rank_burst_3p75rps
+TRACE=traces/w00_seed2027_hetero_rank_burst_3p75rps.jsonl
+OUT_ROOT=/home/hzheng/rankflow-results/runs/formal-3x3090-burst-seed2027-3p75rps-gpu123
+
+# tc: --load-metric token_count（不传 routing-capacity / guard / conflict）
+# rankflow_guard: --load-metric rwpt_active --routing-capacity 13859.0 --resource-routing-mode guard
+# rankflow_guard_conflict: 再加 --replication-mode conflict
+env -u CUDA_VISIBLE_DEVICES TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  python -m benchmarks.workload_v2.performance_replay \
+    --run --gpu-ids 1,2,3 --cpu-adapter-cache --dataset "$DATASET" --trace "$TRACE" \
+    --routing-strategy adapter-aware --load-metric rwpt_active \
+    --beta 0.00798 --w1 1.0 --w2 0.4 --routing-capacity 13859.0 \
+    --resource-routing-mode guard --replication-mode conflict --num-token 15000 \
+    --output-dir "$OUT_ROOT/rankflow_guard_conflict_r2"
+
+# 2) Steady 6.0 RPS (3×3090, GPUs 1,2,3)
+DATASET=/home/hzheng/rankflow-results/datasets_3090/azure_llama2_v2_release1
+TRACE=traces/w02_seed2027_production_reference_6rps.jsonl
+OUT_ROOT=/home/hzheng/rankflow-results/runs/formal-3x3090-steady-w02-6rps-gpu123
+```

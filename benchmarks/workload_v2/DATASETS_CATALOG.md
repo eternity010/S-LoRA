@@ -169,6 +169,10 @@ TRACE_STEADY=traces/w02_seed2027_production_reference_8rps.jsonl
 DATASET_BURST=benchmarks/workload_v2/outputs/azure_llama2_v2_hetero_rank_burst_200s
 # 三个独立种子：seed2027 / seed2028 / seed2029
 TRACE_BURST=traces/w00_seed2027_hetero_rank_burst_200s_5rps.jsonl
+
+# 3×RTX 3090 算力等比派生突发集（位于 3090 节点 /home/hzheng/rankflow-results/datasets_3090/）
+# 由主集 B 按 4/3 等比拉伸到达时间（5.0 RPS/200s → 3.75 RPS/266.67s，1000 条请求内容/Rank/波次 100% 不变，SHA-256 审计通过）
+# TRACE_BURST_3090=traces/w00_seed2027_hetero_rank_burst_3p75rps.jsonl
 ```
 
 ### 5.4 待执行实验计划：稳态 Rank 分布敏感性实验（`w02 / seed 2027 / 8 RPS`）
