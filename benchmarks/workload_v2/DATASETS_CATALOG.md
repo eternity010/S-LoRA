@@ -175,13 +175,15 @@ TRACE_BURST=traces/w00_seed2027_hetero_rank_burst_200s_5rps.jsonl
 # TRACE_BURST_3090=traces/w00_seed2027_hetero_rank_burst_3p75rps.jsonl
 ```
 
-### 5.4 待执行实验计划：稳态 Rank 分布敏感性实验（`w02 / seed 2027 / 8 RPS`）
+### 5.4 稳态 Rank 分布敏感性实验进度与说明
 
 - **论文定位**：支撑实验章节独立小节《不同 LoRA Rank 分布下的鲁棒性与稳健性分析》，回答“当线上 Rank 占比从高 Rank 偏多切换为三档均衡或轻量主导时，三层协同机制是否依然有效且在轻量场景下零负优化”。
-- **控制变量设计**：固定同一稳态底盘（`w02 / seed 2027 / 8 RPS`，`1440` 请求 / `180 s`，每条请求的到达时间与输入/输出长度完全一致），仅改变 Rank 配额分布：
+- **✅ `3×RTX 3090`（`w02 / seed 2027 / 6.0 RPS`，GPUs `1,2,3`）3×3 = 9 组完整矩阵已全部跑齐并归档**：
+  - `production_reference`（`115 / 756 / 569`）、`balanced`（`480 / 480 / 480`）、`low_rank_hot`（`1047 / 262 / 131`）三套同到达同长度轨迹均已跑完 `TC / RF+Guard / RF+Guard+Conflict` 全部 9/9 `1440/1440 passed`，完整结果见 [`HETERO_RANK_BURST.md`](HETERO_RANK_BURST.md) 第 6.3 节。
+- **⬜ 可选补充：`2×L40`（`w02 / seed 2027 / 8.0 RPS`）同口径补跑计划**：
   1. `production_reference`（`115 / 756 / 569`，中高 Rank 主导）— ✅ 已在 `formal-8rps-w02-nt15000-gpu02` 跑齐 `TC / RF+Guard / RF+Guard+Conflict`；
-  2. `balanced`（`480 / 480 / 480`，三档均衡）— ⬜ 待补跑 3 组；
-  3. `low_rank_hot`（`1047 / 262 / 131`，轻量 `r16` 主导）— ⬜ 待补跑 3 组。
+  2. `balanced`（`480 / 480 / 480`，三档均衡）— ⬜ 待 L40 宿主机空闲（`load < 4`）后可选补跑 3 组；
+  3. `low_rank_hot`（`1047 / 262 / 131`，轻量 `r16` 主导）— ⬜ 待 L40 宿主机空闲后可选补跑 3 组。
 - **开跑前与跑后环境体检要求**：
   - 开跑前确认 `uptime` 1 分钟 `load average < 4` 且选定双卡完全空闲（避免宿主机多进程 CPU 争抢导致控制面降频与 `stale_report`）；
   - 跑完核对 `tracked_worktree_dirty=false`、各组 `[Profiler]` 基速一致且 `stale_report ≤ 1`。
