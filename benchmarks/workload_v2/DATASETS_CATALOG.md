@@ -173,6 +173,10 @@ TRACE_BURST=traces/w00_seed2027_hetero_rank_burst_200s_5rps.jsonl
 # 3×RTX 3090 算力等比派生突发集（位于 3090 节点 /home/hzheng/rankflow-results/datasets_3090/）
 # 由主集 B 按 4/3 等比拉伸到达时间（5.0 RPS/200s → 3.75 RPS/266.67s，1000 条请求内容/Rank/波次 100% 不变，SHA-256 审计通过）
 # TRACE_BURST_3090=traces/w00_seed2027_hetero_rank_burst_3p75rps.jsonl
+
+# RTX 3090 稳态弱扩展性与负载-延迟曲线派生集（位于 3090 节点 /home/hzheng/rankflow-results/datasets_3090/azure_llama2_v2_w02_curve_3090）
+# 由主集 A w02_seed2027_production_reference_6rps 精确等比缩放生成 4 RPS (360s) 与 7 RPS (205.71s)，1440 条请求内容/Rank 100% 不变
+# TRACE_CURVE_3090=traces/w02_seed2027_production_reference_{4,7}rps.jsonl
 ```
 
 ### 5.4 稳态 Rank 分布敏感性实验进度与说明
