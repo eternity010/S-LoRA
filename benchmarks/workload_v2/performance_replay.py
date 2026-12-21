@@ -232,7 +232,8 @@ async def replay_requests(host, plan, *, timeout_s=600, records=None):
     # Prepare text outside the measured window; no tokenization or disk writes inside replay.
     prompts = {length: render_prompt(length) for length in {row['input_len'] for row in plan['requests']}}
     prefix = 'perf-' + uuid4().hex
-    async with aiohttp.ClientSession(trust_env=False, connector=aiohttp.TCPConnector(limit=0),
+    # Keep idle client sockets below uvicorn's 5s default keep-alive timeout to avoid reuse races.
+    async with aiohttp.ClientSession(trust_env=False, connector=aiohttp.TCPConnector(limit=0, keepalive_timeout=2.0),
                                     timeout=aiohttp.ClientTimeout(total=timeout_s, sock_connect=min(10, timeout_s))) as session:
         wall_start = datetime.now(timezone.utc).isoformat()
         started = time.monotonic()
