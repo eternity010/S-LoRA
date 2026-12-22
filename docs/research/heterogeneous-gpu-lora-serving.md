@@ -1,6 +1,6 @@
 # 硕士论文第二部分选题报告与系统设计提纲
 
-> **文档状态**：正式选题汇报与设计基线（2026-12-20，已完整纳入 RTX 3090 Step 0 + 实验 A + 实验 C 真机实证）  
+> **文档状态**：正式选题汇报与设计基线（2026-12-22，已完整纳入 L40 + RTX 3090 严格同口径五维标定、实验 A 与实验 C 真机实证）  
 > **代码分支**：`scheduler-opt`  
 > **前置基础**：第一部分同构多卡三层调度系统已定稿归档，参见 [HETERO_RANK_BURST.md](../../benchmarks/workload_v2/HETERO_RANK_BURST.md)、[routing-coupled-lora-replication.md](routing-coupled-lora-replication.md) 与 [DATASETS_CATALOG.md](../../benchmarks/workload_v2/DATASETS_CATALOG.md)。
 
@@ -72,11 +72,11 @@
 | 实测维度 | NVIDIA L40 (48 GB) | NVIDIA RTX 3090 (24 GB) | NVIDIA RTX 4090 (24 GB，可选三级扩展) | 调度意义 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Prefill（计算密集）** | `[Profiler]` `110.8 us/tok`<br>OLS 基准 $a_0$: `93.60 us/tok`<br>`len=1024, r=128`: `228.61 ms` | `[Profiler]` `249.8 us/tok`<br>OLS 基准 $a_0$: `218.50 us/tok`<br>`len=1024, r=128`: `463.49 ms` | 理论 FP16 算力极强（待空闲卡实测） | 3090 Prefill 比 L40 慢 **`2.25–2.33×`**，不宜承接长 Prompt / 大 Rank 重算请求 |
-| **Decode（访存带宽密集）** | `[Profiler]` **`20.2 ms/step`**<br>（GDDR6 `864 GB/s`） | `[Profiler]` **`21.5 ms/step`**<br>（GDDR6X `936 GB/s`） | GDDR6X **`1008 GB/s`**（理论 Decode 最快，待实测） | **3090 Decode 几乎追平 L40（仅 `1.06×`）！** 是榨干旧卡的核心甜点区 |
-| **Prefill/Decode 比 $\alpha$** | `~184` | `86.1`（差距 **`2.1×`**） | 待实测 | 各卡阶段敏感度完全不同 |
-| **Rank 计算斜率 $\beta_i$** | `0.00954`（$R^2=0.9969$） | `0.00798`（$R^2=0.9996$） | 待实测 | 同构单一 $\beta$ 在异构集群中必然失真 |
-| **统一显存池容量上限** | 约 `55k–60k` cells（`@15k` 占 `~22 GB`） | **实测安全上限 `18,000–18,500` cells**（`0.512 MiB/cell`，`@18.5k` 峰值 `23.0 GB` 剩 `1.56 GB`） | 与 3090 同为 24 GB（约 `18k–18.5k` cells） | L40 可用池是 3090/4090 的 **`~3.0–3.2×`**；24 GB 卡在 `15k/0.2` 下仅能稳放 **4 把 `r128`**（或 32 把 `r16`） |
-| **PCIe 与 LoRA 冷加载** | PCIe Gen4×16（待空闲用同口径端到端脚本补测） | PCIe Gen3×16，实测端到端冷加载额外 TTFT：<br>`r16=6.20 ms`, `r64=22.79 ms`, **`r128=47.76 ms`** | **实测主板 PCIe Gen3×16**（冷加载同样偏慢，待实测） | 3090/4090 冷载 `r128` 代价高且呈线性放大 `7.7×`，严禁在 24 GB 卡上频繁换入大 Rank |
+| **Decode（访存带宽密集）** | `[Profiler]` **`20.2–20.4 ms/step`**（GDDR6 `864 GB/s`）<br>Batched `r16/r128` (`n=6` 中位): `bs=8` **`27.1/28.4 ms`**、`bs=16` `29.5/31.9 ms` (`542/502 tok/s`) | `[Profiler]` **`21.5 ms/step`**（GDDR6X `936 GB/s`）<br>Batched `r16/r128`: `bs=8` **`27.0/28.6 ms`**、`bs=16` `34.2/37.1 ms` (`468/431 tok/s`) | GDDR6X **`1008 GB/s`**（理论 Decode 最快，待实测） | **`bs=1–8` 下 3090 几乎完全追平 L40（`1.00–1.06×`）！** `bs=16` 时 L40 拉开 `+16%`；中小批 Decode 是榨干旧卡的核心甜点区 |
+| **Prefill/Decode 比 $\alpha$** | `~184`（今日 GPU-2 实测 `184.1`） | `86.1`（差距 **`2.1×`**） | 待实测 | 各卡阶段敏感度完全不同 |
+| **Rank 斜率 $\beta_i$ 与同口径容量 $C_i$** | $\beta = 0.00954$（$R^2=0.9969$）<br>`0.5s` 扫频拐点 **`4.0 RPS`**, **$C_{\text{L40}} \approx 21,050$**（双卡 `21,003/21,097`，差 `0.4%`） | $\beta = 0.00798$（$R^2=0.9996$）<br>`0.5s` 扫频拐点 **`2.0 RPS`**, **$C_{3090} = 13,859$** | 待实测 | L40 拐点吞吐 **`2.0×`**、同口径 RWPT 容量 **`1.52×`**；同构单一 $(\beta, C)$ 必然失真 |
+| **统一显存池容量上限** | 约 `55k–60k` cells（`@15k` 占 `~21.0–21.4 GB`） | **实测安全上限 `18,000–18,500` cells**（`0.512 MiB/cell`，`@18.5k` 峰值 `23.0 GB` 剩 `1.56 GB`） | 与 3090 同为 24 GB（约 `18k–18.5k` cells） | L40 可用池是 3090/4090 的 **`~3.0–3.2×`**；24 GB 卡在 `15k/0.2` 下仅能稳放 **4 把 `r128`**（或 32 把 `r16`） |
+| **PCIe 与 LoRA 冷加载** | PCIe Gen4×16，双卡配对中位（`n=10`）：<br>`r16=5.72 ms`, `r64=17.20 ms`, **`r128=31.84 ms`** | PCIe Gen3×16，实测端到端冷加载额外 TTFT：<br>`r16=6.20 ms`, `r64=22.79 ms`, **`r128=47.76 ms`** | **实测主板 PCIe Gen3×16**（冷加载同样偏慢，待实测） | Gen4 在 `r64/r128` 实测快 **`1.32× / 1.50×`**；3090 冷载 `r128` 放大 `7.7×`，严禁在 24 GB 卡频繁换入大 Rank |
 
 ### 3. 前期真机动机验证（实验 A：RTX 3090 “甜点区 vs 毒药区 vs 混合连坐拖垮”）
 已在 RTX 3090 GPU 0（`num_token=15000, max_lora_ratio=0.2`）上完成 4 组同种子泊松到达真机实证（数据归档于 [expA_summary.json](../../benchmarks/routing_comparison_results/expA_3090_sweetspot_vs_poison/expA_summary.json)，宿主机 `load 1.28–2.67`，`100%` 精确长度生成）：
@@ -111,9 +111,9 @@
   1. **纯 DP 甜点完美线性扩展 + 同构堆旧卡无法拯救 `r128`**：甜点下 `2×3090` 达到 **`2.00–2.01×` 线性扩展**（`4.70 req/s`）；但混合负载下即便开满第一章三层调度，两张 3090 仍发生 `49` 次驱逐、`heavy` Strict 达标率仅 **`18.0%`**、整体 Goodput 暴跌 **68%**——从反面坐实了必须把 `r128` 卸载给 48 GB L40 协同。
   2. **抓出第一章 `RWPT` 的“Decode 并发盲区”（指导模块二必改项）**：`dp2_sweet_4p0 / 5p0` 中两张卡出现 **`3 : 1` 严重流量倾斜**（Worker 0 独扛 `75%` 流量 = `3.75 RPS / 600 decode tok/s`）。根因在于第一章 `RWPT-Active` 仅以 **Prefill 算力** 计费，短输入（`192 in`）的 RWPT 极小，完全看不见长输出（`160 out` 占卡 `~5.5s`）的 **Decode 批并发压力**，致使 3 把 `r16` 死粘在 Worker 0 上。该实证直接证明第二章路由器**必须显式将 Decode 批并发 $B_i$ 与 $t_{\text{dec}, i}(B_i) \cdot \hat{L}_{\text{out}}$ 纳入路由代价**。
 
-> **严格数据口径说明（已核查）**：
-> - 3090 已完成全部摸底：Step 0A Rank 剖面（360 样本，最大 CV `2.28%`，见 [llama2_3090_rank_profile/run1](../../benchmarks/routing_comparison_results/llama2_3090_rank_profile/run1/metadata.json)）、Step 0B Decode/冷加载/显存摸底（见 [step0b_summary.json](../../benchmarks/routing_comparison_results/llama2_3090_step0b/step0b_summary.json)）、`0.5s` 高频单卡容量扫频（`num_token=15000, beta=0.00798`，`1.0–3.0 RPS` 严格单调，`2.0 RPS` 稳态拐点 `P95 RWPT = 13,859`，`n=70~97`）、实验 A 与实验 C。
-> - **禁止跨口径比较**：第一章 L40 沿用的 `C = 8993.4` 采自旧版 `10s` 低频采样（每阶段 `n=2~3`），且此前日志中的 `2.2 ms` 为异步发射耗时而非端到端冷加载时间。后续需在 L40 宿主机 CPU 空闲（`load < 4`）时，以**完全相同的 `0.5s` 高频扫频脚本与端到端冷加载脚本**补齐 L40 与（可选）4090 的可比数据。
+> **严格数据口径说明（已核查，L40 + 3090 均已同口径齐备）**：
+> - **3090 侧**：已完成 Step 0A Rank 剖面（360 样本，最大 CV `2.28%`，见 [llama2_3090_rank_profile/run1](../../benchmarks/routing_comparison_results/llama2_3090_rank_profile/run1/metadata.json)）、Step 0B Decode/冷加载/显存摸底（见 [step0b_summary.json](../../benchmarks/routing_comparison_results/llama2_3090_step0b/step0b_summary.json)）、`0.5s` 高频单卡容量扫频（`num_token=15000, beta=0.00798`，`1.0–3.0 RPS` 严格单调，`2.0 RPS` 稳态拐点 `P95 RWPT = 13,859`，`n=70~97`）、实验 A 与实验 C。
+> - **L40 侧同口径补测已完成跨日双卡核验**（12-20 GPU 0 + 12-22 GPU 2，见 [llama2_l40_step0b_clean_gpu2/step0b_summary.json](../../benchmarks/routing_comparison_results/llama2_l40_step0b_clean_gpu2/step0b_summary.json) 与 `/home/hzheng/rankflow-results/capacity-sweep/l40-1gpu-15000-b00954-hf05-clean-gpu2/phase_points.json`）：GPU-2 扫频 `[Profiler]` 为干净基速（`110.8 us/tok, 20.39 ms/step, Alpha=184.1`），`4.0 RPS` 稳态拐点在双卡上以 **`0.4%`** 误差精准复现（`21,003` vs `21,097`，`C_L40 ≈ 21,050`），`n=10` 配对中位 PCIe Gen4 冷加载为 `5.72 / 17.20 / 31.84 ms`（免疫宿主机 `load=35–45/192 核` 下的偶发单次抢占毛刺），`n=6` Batched Decode 中位实证 `bs=4–8` 时 3090 完全追平 L40。*(注：第一章同构实验沿用的旧版 `10s` 低频采样 `C = 8993.4` 仅保留作第一章历史基准，第二章异构建模全部统一采用 `0.5s` 高频同口径参数 `C_L40 ≈ 21,050` 与 `C_3090 = 13,859`。)*
 
 ---
 
@@ -189,7 +189,7 @@
 
 ## 七、近期可执行里程碑
 
-1. **M1 — 同口径标定补齐（3090 侧已全部完成 ✅；待 L40 空闲补齐，1 天）**：3090 侧 Step 0A/0B/0C、实验 A（甜点/毒药/连坐实证）与实验 C（`18–18.5k` 显存上限、`H_KV=1536–2048`、`2×3090 DP×2` 扩展性与 Decode 并发盲区）已全部完成归档；待 L40 CPU 空闲（`load < 4`）补跑 L40 同口径 `0.5s` 高频单卡容量扫频与端到端 PCIe Gen4 冷加载测试。
+1. **M1 — 同口径五维标定与动机实证（L40 + 3090 基本盘已全部完成 ✅）**：3090 侧 Step 0A/0B/0C、实验 A（甜点/毒药/连坐实证）与实验 C（`18–18.5k` 显存上限、`H_KV=1536–2048`、`2×3090 DP×2` 扩展性与 Decode 并发盲区），以及 L40 侧跨双卡同口径 `0.5s` 高频容量扫频（`4.0 RPS` 拐点 `C_L40 ≈ 21,050`）、Batched Decode（`bs=4–8` 与 3090 持平）与端到端 PCIe Gen4 冷加载（`5.72 / 17.20 / 31.84 ms`）均已完成归档；若后续扩展接入 `4090`，再用同一标定脚本补测即可。
 2. **M2 — 跨机远程 Worker 通路（3–4 天）**：改造 `dp_manager.py` / `gpu_worker.py` 支持跨机 IP 绑定与连接（`L40 Router ↔ 3090/4090 Worker`）、独立远程 Worker 启动器与每实例五维画像配置加载，跑通跨机烟雾测试并实测网络延迟占比。
 3. **M3 — 异构新机制与基线实现（4–5 天）**：实现 `Weighted-Hetero`、`Param-Calibrated Ch1` 与 `Ours`（非对称“刚好够用”路由 + 分层驻留/单向溢出），补齐离线与单测验证。
 4. **M4 — 正式真机对照与扩展实验（1 周）**：完成 `1×L40 + 1/2/3×3090` 全套对照、消融与 TCO 成本分析；视 4090 空卡窗口补充三级异构扩展实验。
