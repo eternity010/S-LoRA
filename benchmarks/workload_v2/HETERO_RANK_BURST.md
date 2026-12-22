@@ -231,9 +231,9 @@ env -u CUDA_VISIBLE_DEVICES TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSF
 
 ---
 
-## 6. 跨硬件架构与多卡扩展性泛化验证（`2×/3×RTX 3090`，零改调度代码，2026-12-20 ~ 12-21）
+## 6. 跨硬件架构与多卡扩展性泛化验证（`2×/3×RTX 3090`，零改调度代码，2026-12-20 ~ 12-22）
 
-为验证第一章三层协同调度架构在不同 GPU 架构（Ada Lovelace `48 GB L40` → Ampere `24 GB RTX 3090`）、更高并行规模（`2 Worker → 3 Worker` 弱扩展性）、不同 LoRA Rank 分布与高负载边缘下的泛化能力，我们在干净独占的 **RTX 3090 节点（提交 `7a106bf` / `5fde260` / `c9befe2`，`tracked_worktree_dirty=false`）** 上完成了 **突发 4 组完整消融 + 稳态 3×3 Rank 分布敏感性 + 稳态高压 `8.0 RPS` + `2×3090 @ 4.0 RPS` 弱扩展性，共 19/19 组正式通过实验**。
+为验证第一章三层协同调度架构在不同 GPU 架构（Ada Lovelace `48 GB L40` → Ampere `24 GB RTX 3090`）、更高并行规模（`2 Worker → 3 Worker` 弱扩展性）、不同 LoRA Rank 分布与全负载区间（拐点前缘 → 临界饱和 → 物理过载）下的泛化能力，我们在干净独占的 **RTX 3090 节点（提交 `7a106bf` / `5fde260` / `c9befe2` / `3eb1ad6` / `ce2adf5`，`tracked_worktree_dirty=false`）** 上完成了 **突发 4 组完整消融 + 稳态 3×3 Rank 分布敏感性 + 稳态四点负载-延迟曲线（`6.0 / 7.0 / 7.5 / 8.0 RPS`）+ `2×3090 @ 4.0 RPS` 弱扩展性，共 25/25 组正式通过实验**。
 
 > *注：提交 `c9befe2` 仅在客户端回放脚本 `performance_replay.py` 中补充 `aiohttp.TCPConnector(limit=0, keepalive_timeout=2.0)`（低于 uvicorn 默认 `5s` 空闲挂断阈值，彻底消除低 RPS 下的偶发 HTTP Keep-Alive 竞态断连），对服务端推理与三层调度逻辑零改动。*
 
@@ -243,7 +243,7 @@ env -u CUDA_VISIBLE_DEVICES TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSF
 - **负载配比**：
   - **突发场景（Burst）**：单卡 RTX 3090 实测有效吞吐约为 L40 的 `0.5×`，因此 `3×3090` 总算力约为 `2×L40` 的 `0.75×`（`(3×0.5)/(2×1.0)`）。将 `hetero_rank_burst_200s`（`seed 2027`）的 `req_time` 按精确比例 `4/3` 线性拉长（`5.0 RPS / 200s → 3.75 RPS / 266.67s`，单卡 `1.25 RPS`，突发峰值 `6.0 RPS = 2.0 RPS/卡`，1000 条请求的 prompt/output/rank/突发波次结构 100% 保持不变，通过 `performance_replay --dry-run` 完整 SHA-256 校验）；
   - **稳态 Rank 分布敏感性矩阵（Steady 3×3）**：直接使用未改动的官方主集 `azure_llama2_v2_release1` 中的 `w02 / seed 2027 / 6.0 RPS`（`2.0 RPS/卡`，精准落在单卡 3090 稳态拐点，`1440` 请求 / `240s`）三条严格控制变量轨迹：`production_reference`（`avg_r=85.5`）、`balanced`（`avg_r=69.3`）、`low_rank_hot`（`avg_r=34.9`），三套轨迹逐条请求的到达时间、输入长度（均 `740.8`）与输出长度（均 `46.0`）完全相同。
-- **环境洁净度**：13 组正式实验全部通过 `performance_result=true`（Burst `1000/1000`、Steady `1440/1440`，零失败），80 核宿主机 `load average` 为 `0.43–7.38`，全部 GPU `[Profiler]` 基速高度一致（Prefill `247.3–254.5 us/tok`，Decode `21.28–23.19 ms/step`），客户端发包延迟 `send_delay P99 ≤ 4.37 ms`。
+- **环境洁净度**：25 组正式实验全部通过 `performance_result=true`（Burst `1000/1000`、Steady `1440/1440`，零失败、`gpu_observations` 零外部进程入侵），80 核宿主机 `load average` 为 `0.43–7.38`，全部 GPU `[Profiler]` 基速高度一致（Prefill `246.8–254.5 us/tok`，Decode `21.26–23.45 ms/step`），客户端发包延迟 `send_delay P99 ≤ 4.37 ms`。
 
 ### 6.2 突发场景 3 卡四组完整消融（`Burst 3.75 RPS`, `seed 2027`, GPUs `1,2,3`）
 
@@ -288,20 +288,39 @@ env -u CUDA_VISIBLE_DEVICES TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSF
   2. **三档均衡（`balanced`, `avg_r=69.3`）——轻拐点自动收敛、零负优化**：压力降至未饱和区间（TTFT P99 仅 `1.56–1.72s`），Layer 3 派发次数较 `production_reference` 自动收手 **`-78%`**（`9 → 2` 次，仅落地 `1` 次、**`0` 淘汰**），三层保持更高吞吐（`+0.9%`）、更高缓存命中率（`+0.56~+0.63 pp`）和更低 E2E P95（`-3.8%~-5.8%`）；TTFT 处于冷启动复测噪声带内（参考同集 `tc_r1` 为 `0.600/1.099/1.790s`），统计无退化。
   3. **轻量高集中（`low_rank_hot`, `avg_r=34.9`）——揭露 `TC` 的“活跃批次盲区”并验证 Layer 2/3 自静默**：高热点集中（命中率 `~75%`）暴露了 `TC` 仅计等待队列（`pending_raw_tokens`）而对正在执行的活跃批次失明的致命缺陷——每当热门 `r16` 所在的 Worker 2 等待队列短暂归零时，`TC` 持续借缓存亲和向其倾倒请求，导致严重单卡倾斜（`406:450:584`，极差 **`178`**），把 `TC` 的 TTFT P99 推高至 `2.244s`（甚至高于最重的 `production_reference`）。反观本文三层架构呈现出教科书级的**“分层职责清晰”**：**Layer 1 (`RWPT-Active`)** 实时感知活跃批次，将 3 卡极差压低 **7 倍**（`178 → 25`，`475:470:495`），直接带来 **TTFT Avg `-14.3%` / P90 `-17.5%` / P95 `-24.5%` / P99 `-36.6%`、E2E P95 `-13.6%` / P99 `-19.5%` 且 Cache Hit 反升 `+1.04~+1.46 pp`**；同时 **Layer 2 (`Guard`) 与 Layer 3 (`Conflict`)** 感知显存完全充裕（**`all_budgets_tight = 0`**），**自动进入安静模式（Guard 0 次切换、Conflict 仅 2 次极轻 `r16` 预取且 0 淘汰）**，绝不对轻量负载画蛇添足。
 
-### 6.4 稳态高压边缘对照与过载自保验证（`3×RTX 3090`, `Steady w02 / 8.0 RPS`, GPUs `1,2,3`）
+### 6.4 稳态四点负载-延迟曲线与“三级拐点分离”实证（`3×RTX 3090`, `6.0 / 7.0 / 7.5 / 8.0 RPS`, GPUs `1,2,3`）
 
-- 证据目录（已同步回 L40）：`/home/hzheng/rankflow-results/runs/formal-3x3090-steady-w02-8rps-gpu123/{tc,rankflow_guard,rankflow_guard_conflict}`（`1440` 请求 / `180s`，单卡 `2.67 RPS`，三组均 `1440/1440 passed`、`[Profiler]` 干净一致：Prefill `247.4–252.6 us/tok`，Decode `21.27–22.92 ms/step`）。
+固定同一高秩生产参考负载（`w02 / seed 2027 / production_reference`，`1440` 请求，输入均 `740.8`、输出均 `46.0`、`avg_r=85.5`），仅将到达时间按精确线性比例压缩至 `6.0 / 7.0 / 7.5 / 8.0 RPS`（`240.0 / 205.71 / 192.0 / 180.0s`，与官方 `6rps / 8rps` 对齐误差 `2.84e-14`）。全部 **12/12 组**均 `1440/1440 passed`、`gpu_observations` 零外部进程、`[Profiler]` 干净一致（Prefill `247.0–252.6 us/tok`，Decode `21.26–23.45 ms/step`，`send_delay P99 ≤ 3.60 ms`）。
 
-| 策略组（`3×RTX 3090`, `8.0 RPS`） | `run_id` | Cache Hit | **吞吐量**（排空时长） | **TTFT Avg / P90** | **TTFT P95 / P99** | **E2E Avg / P90 / P99** | Guard 切换 / 紧缺 | Layer 3 预取派发 / **实际落地** |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`TC`** (`token_count`) | `run-5e96b01b...` | `61.25%` | `7.414 rps` (`194.22s`) | `3.130 / 6.224s` | `6.970 / 8.598s` | `7.960 / 14.366 / 33.342s` | — | — |
-| **`RF + Guard`** (L1+L2) | `run-f25513be...` | `60.83%` | `7.353 rps` (`195.84s`) | `2.904 / `**`5.196s`** (`-16.5%`) | `6.013 / `**`7.002s`** (`-18.6%`) | `7.717 / 13.894 / `**`30.766s`** (`-7.7%`) | `68` 同缓存 + `1` 破缓存 / `tight=812` | — |
-| **`RF + Guard + Conflict`** (L1+L2+L3) | `run-6db3517f...` | `59.79%` | **`7.445 rps`** (`193.41s`) | **`2.114 / 4.244s`** (`-31.8%`) | **`4.871 / 5.821s`** (`-32.3%`) | **`6.855 / 12.874`**` / 31.680s` | `79` 同缓存 + `6` 破缓存 / `tight=737` | 派发 `4` / **落地 `0`（安全拒载，`0` 淘汰）** |
+- 证据目录（全部已同步回 L40）：
+  - `6.0 RPS`：`/home/hzheng/rankflow-results/runs/formal-3x3090-steady-w02-6rps-gpu123/{tc,rankflow_guard,rankflow_guard_conflict}`
+  - `7.0 RPS`：`/home/hzheng/rankflow-results/runs/formal-3x3090-steady-w02-7rps-gpu123/{tc_r2,rankflow_guard,rankflow_guard_conflict}`
+  - `7.5 RPS`：`/home/hzheng/rankflow-results/runs/formal-3x3090-steady-w02-7p5rps-gpu123/{tc,rankflow_guard,rankflow_guard_conflict}`
+  - `8.0 RPS`：`/home/hzheng/rankflow-results/runs/formal-3x3090-steady-w02-8rps-gpu123/{tc,rankflow_guard,rankflow_guard_conflict}`
 
-- **严格因果审计结论（严禁错误归因！）**：
-  1. **高压区 L1+L2 显著拉开剪刀差**：当流量从拐点 `6.0 RPS` 推高至高压区 `8.0 RPS`（`TC` TTFT P90 飙升 `5.5×` 至 `6.224s`），`RWPT-Active + Guard` 将 TTFT P90 压低 **`16.5%–31.8%`**（`5.196s / 4.244s`）、TTFT P99 压低 **`18.6%–32.3%`**（`7.002s / 5.821s`），E2E P99 压低 `1.7–2.6s`；
-  2. **如实拆解 `guard` 与 `conflict` 之间的 `0.79s` 差值——近饱和路径方差而非 Layer 3 复制收益**：在 `conflict` 组中，`45` 次候选中 `33` 次被 `insufficient_kv_headroom` 拦截、`8` 次被 `target_memory_higher` 拦截，其余 `4` 次派发至 Worker 后全被 `insufficient_evictable_lora_cells` 安全跳过（**实际落地 `succeeded = 0`、`evicted = 0`**）。因此两组从因果上均运行纯 L1+L2 策略，彼此间 `2.904s` vs `2.114s` 源于系统逼近饱和（$\rho \approx 0.95$）时对早期破缓存分叉（`1` 次 vs `6` 次）的排队路径敏感性（合并两次独立重复：`RWPT+Guard` 均值 TTFT P90 = **`4.72 ± 0.48s`**、P99 = **`6.41 ± 0.59s`**，仍大幅领先 `TC`）；
-  3. **验证 Layer 3 极端高压自保熔断**：在全集群显存高度紧张（`all_budgets_tight > 730`）时，Router KV 护栏与 Worker 孤本/活跃护盾双重兜底实现 **`0` 强行复制、`0` 误逐**，杜绝过载期雪崩。
+| 负载点（中段物理上限 `~7.74 RPS`） | 策略组 | `run_id` | Cache Hit | 吞吐量（中段处理率） | **TTFT Avg / P50 / P90** | **TTFT P95 / P99** | **E2E Avg / P90 / P95 / P99** | Guard 切换（同+破）/ `blocked` / `tight` | Layer 3 落地 / 派发（淘汰） |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`6.0 RPS`**<br>($\rho \approx 0.78$, `240s`) | `TC` | `run-62d735b3...` | `56.67%` | `5.853` (`5.93`) | `0.639 / 0.525 / 1.140s` | `1.377 / 2.193s` | `3.960 / 8.165 / 11.098 / 20.217s` | — | — |
+| | `RF + Guard` | `run-54b6945b...` | `56.04%` | `5.871` (`5.93`) | **`0.638`**` / 0.558 / 1.127s` | `1.352 / 1.744s` | `3.779 / `**`7.488`**` / 10.414 / `**`17.780s`** | `9` (`5+4`) / `36` / `13` | — |
+| | **`RF + Guard + Conflict`** | `run-2e2a6f95...` | `55.69%` | **`5.911`** (`5.94`) | `0.645 / 0.566 / `**`1.112s`** | **`1.300 / 1.738s`** (`-20.8%`) | **`3.742`**` / 7.871 / `**`9.948`**` / 19.215s` | `6` (`0+6`) / `25` / `8` | `6 / 9`（淘汰 `4`） |
+| **`7.0 RPS`**<br>($\rho \approx 0.90$, `205.7s`) | `TC` (`tc_r2`) | `run-7022d425...` | `57.50%` | `6.744` (`6.89`) | `0.912 / 0.694 / 1.722s` | `2.519 / 4.291s` | `5.016 / 9.636 / 13.113 / 25.143s` | — | — |
+| | `RF + Guard` | `run-aa2f44a9...` | `57.29%` | `6.709` (`6.93`) | `0.797 / 0.680 / 1.432s` | `1.714 / `**`2.521s`** (`-41.2%`) | `4.715 / 9.370 / 12.744 / 23.527s` | `20` (`16+4`) / `69` / `144` | — |
+| | **`RF + Guard + Conflict`** | `run-593b7742...` | `57.43%` | `6.733` (**`6.94`**) | **`0.779 / 0.672 / 1.356s`** (`-21.3%`) | **`1.647`** (`-34.6%`) / `2.770s` (`-35.4%`) | **`4.628 / 9.129 / 12.125 / 21.991s`** (`-12.5%`) | **`32` (`29+3`) / `45` / `155`** | **`5 / 9`（`0` 淘汰）** |
+| **`7.5 RPS`**<br>($\rho \approx 0.97$, `192s`) | `TC` | `run-901aba14...` | `59.17%` | `7.176` (`7.35`) | `1.058 / 0.794 / 2.149s` | `2.758 / 4.399s` | `5.358 / `**`10.302`**` / 13.889 / 25.787s` | — | — |
+| | `RF + Guard` | `run-032e522d...` | `57.92%` | `7.130` (`7.38`) | `1.112 / 0.860 / 2.172s`（⚠️ 倒挂） | `2.746 / 4.033s` | `5.627 / 11.284 / 14.528 / 27.294s`（⚠️ 倒挂） | `67` (`57+` **`10`**) / `94` / `402` | — |
+| | **`RF + Guard + Conflict`** | `run-0861929f...` | `57.92%` | **`7.176`** (**`7.39`**) | **`0.989 / 0.779 / 1.896s`** (`-11.8%`) | **`2.481 / 3.723s`** (`-15.4%`) | **`5.282`**` / 10.512 / `**`13.360 / 25.628s`** | **`42` (`35+7`) / `75` / `308`** | **`6 / 23`（`0` 淘汰）** |
+| **`8.0 RPS`**<br>($\rho > 1$ 过载, `180s`) | `TC` | `run-5e96b01b...` | `61.25%` | `7.414` (`7.74`) | `3.130 / 2.833 / 6.224s` | `6.970 / 8.598s` | `7.960 / 14.366 / 18.340 / 33.342s` | — | — |
+| | `RF + Guard` | `run-f25513be...` | `60.83%` | `7.353` (`7.72`) | `2.904 / 2.785 / `**`5.196s`** (`-16.5%`) | `6.013 / `**`7.002s`** (`-18.6%`) | `7.717 / 13.894 / 17.233 / `**`30.766s`** (`-7.7%`) | `69` (`68+1`) / `15` / `812` | — |
+| | **`RF + Guard + Conflict`** | `run-6db3517f...` | `59.79%` | **`7.445`** (**`7.76`**) | **`2.114 / 1.837 / 4.244s`** (`-31.8%`) | **`4.871 / 5.821s`** (`-32.3%`) | **`6.855 / 12.874 / 16.666`**` / 31.680s` | `85` (`79+6`) / `27` / `737` | **`0 / 4`（安全拒载，`0` 淘汰）** |
+
+- **四点曲线揭示的“三级策略拐点逐级右移”与严格因果审计结论**：
+  1. **标定真实硬件天花板（`~7.74 RPS`）**：通过 `8.0 RPS` 中段稳态完成速率（第 25%→95% 完成请求的时间斜率）测得 `3×RTX 3090` 在该工作负载上的物理服务上限为 **`7.72–7.76 RPS`**（总吞吐 `~7.4 rps` 系受末尾 ~14s 排空长尾摊薄），因此 `8.0 RPS` 属于 $\rho > 1$ 的全时段单调积压过载区（Q1→Q4 TTFT 持续线性攀升）。
+  2. **第一级拐点——`TC` 基线在 `6.5 ~ 7.0 RPS` 率先失稳**：在 `7.0 RPS` 下，`TC` 的中段完成率（`6.89 rps`）已落后于输入速率，末段 Q4 TTFT P90 飙升至 `3.26s`、全局 P95 暴涨 `+83%`（`1.38 → 2.52s`）、P99 翻倍至 `4.291s`；按 `TTFT P95 ≤ 2.0s` 或 `P99 ≤ 3.0s` 计，`TC` 在 **`6.4–6.6 RPS`** 即已击穿 SLO。而同一负载下本文两套方案保持全时段稳态（Q1–Q3 均平直在 `0.66–0.79s`，Q4 P90 仅 `1.63–1.70s`）。
+  3. **`7.0 RPS` 黄金协同实证（Layer 2 ↔ Layer 3 正向闭环）**：在 `7.0 RPS` 下，Layer 3 精准零淘汰落地 **`5/9` 次预取**（`3×r128 + 2×r64`，耗时 `2.15–2.56 ms`，`evicted_adapters_total = 0`），直接把 Layer 2 的 `blocked_cache_breaks` 从 **`69 → 45`（`-34.8%`）**、零冷加载 `same_cache_switches` 从 **`16 → 29`（`+81.3%`）**、紧急破缓存从 `4 → 3`，最终实现相对 `TC` 的 **TTFT Avg `-14.6%` / P90 `-21.3%` / P95 `-34.6%` / Max `-26.4%`（`6.23s → 4.59s`）与全局 E2E P99 `-12.5%`**（三个 Rank 的 E2E P99 全部严格单调递减；*客观注明：因 `7.0 RPS guard` 在 GPU-1/2 的 Decode 探针为 `22.88/23.45 ms`，略慢于 `conflict` 的 `21.51/21.38 ms`，`conflict` 相对 `guard` 约 `1–2%` 的 E2E/TPOT 增益中含少量硬件基速波动，且全局 TTFT P99 `2.770s` 略高于 `guard` 的 `2.521s`，但仍远低于 `TC` 的 `4.291s`*）。
+  4. **第二级与第三级拐点分离——`7.5 RPS`（$\rho \approx 0.97$）直接证明高压临界必须配 Layer 3**：
+     - **`RF + Guard`（L1+L2）的拐点卡在 `7.1 ~ 7.3 RPS`**：当负载推高到 `7.5 RPS` 时，`Guard` 单独运行落入“单卡频频告急（`deficit > 2048`）而邻卡偶有 `≥1536` 余量”的临界带，被迫触发 **`10` 次反应式硬破缓存（`emergency_cache_break`，为 `6/7 RPS` 的 `2.5×`）**，`blocked=94, tight=402`，导致 Cache Hit 下跌 `-1.25 pp` 并在 `[24, 72s)` 引发排队抖动，虽然 TTFT P99（`4.033s`）和末段 `[168, 192s)` 仍优于 `TC`，但 Avg/P50 TTFT 与 E2E 全面落后 `TC` `+5% ~ +9.5%`（且 `[Profiler]` 与 `TC` 精确一致 `21.33–21.52 ms`，确认系真实系统机制回退而非环境噪音）；
+     - **加上 Layer 3（`RF + Guard + Conflict`）一举把拐点右推至紧贴硬件天花板的 `~7.5+ RPS`**：Layer 3 评估 `98` 次冲突候选，经 Router KV 护栏（拦下 `57` 次）与 Worker 护盾（跳过 `17` 次）双层过滤后**零淘汰落地 `6` 个副本**（`2×r128 + 4×r64`，耗时 `2.09–2.29 ms`，`evicted = 0`），立竿见影把 `all_budgets_tight` 压低 **`-23.4%`（`402 → 308`）**、`blocked_cache_breaks` 压低 **`-20.2%`（`94 → 75`）**、硬破缓存压低 **`-30.0%`（`10 → 7`）**、总路由切换减少 **`-37.3%`（`67 → 42`）**；不仅 `[24, 72s)` 全面反超，还将末段 `[168, 192s)` TTFT P90 压至 `2.27s`（比 `TC` `4.14s` 低 **`-45.2%`**），最终在 `7.5 RPS`（`97%` 物理利用率）下依然把全量 **TTFT Avg 守在 `0.989s < 1.0s`、P90 守在 `1.896s < 2.0s`**，全 TTFT 分位及 E2E Avg/P50/P95/P99 均拿下三组第一（仅 E2E P90 `10.512s` 略高于 `TC` `10.302s`）。
+  5. **`8.0 RPS`（$\rho > 1$）严格因果审计——过载熔断自保，严禁错误归因**：在 `8.0 RPS` `conflict` 组中，`45` 次候选中 `33` 次被 `insufficient_kv_headroom` 拦截、`8` 次被 `target_memory_higher` 拦截，其余 `4` 次派发至 Worker 后全被 `insufficient_evictable_lora_cells` 安全跳过（**实际落地 `succeeded = 0`、`evicted = 0`**）。因此 `8.0 RPS` 上 `guard` 与 `conflict` 从因果上均运行纯 L1+L2 策略，彼此间 `2.904s` vs `2.114s` 源于过载区（$\rho > 1$）对早期破缓存分叉（`1` 次 vs `6` 次）的排队路径敏感性（合并两次独立重复：`RWPT+Guard` 均值 TTFT P90 = **`4.72 ± 0.48s`**、P99 = **`6.41 ± 0.59s`**，仍大幅领先 `TC` `6.22 / 8.60s`）；同时正面验证了全集群显存锁死（`tight > 730`）时 Layer 3 **`0` 强行复制、`0` 误逐** 的过载自保熔断特性。
 
 ### 6.5 多卡弱扩展性对照（`2×3090 @ 4.0 RPS` vs `3×3090 @ 6.0 RPS`，同 `2.0 RPS/卡`）
 
@@ -323,8 +342,8 @@ env -u CUDA_VISIBLE_DEVICES TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSF
 ### 6.6 跨代硬件零调参的系统边界洞察（衔接第二部分异构研究）
 
 本次在 `RTX 3090` 上**一字不改调度代码**的跨代迁移实测，还暴露出一个极具论文价值的真实系统边界：
-- **遥测新鲜度阈值 `max_report_age_s = 0.5s` 的跨代失配**：在 `L40`（Prefill `~111 us/tok`）上，突发大 Prefill 批次耗时约 `0.3–0.4s`，Guard 的 `stale_report` 回退率仅 **`0–0.2%`**；而在 Prefill 慢 **`2.1×`** 的 `RTX 3090`（`~250 us/tok`）上，突发/高并发大 Prefill 批次耗时经常超过 `0.5s`，导致 Worker 在单步执行完毕前未能上报新心跳，使 Guard 在 Burst 触发 `11.9–16.9%`（`119–169/1000`）、Steady `6 RPS` 触发 `7.9–16.5%`、高压 `8 RPS` 触发 `21%`（`301–304/1440`）次 `stale_report` 回退至基础 RWPT。
-- **双重启示**：① 即便在 `8–21%` 高峰决策被 `0.5s` 阈值短暂屏蔽的情况下，三层架构仍能在 `2×/3×3090` 上打出 Burst TTFT P95 `-56.0%`、Steady `production_reference` TTFT P99 `-20.8%`、`low_rank_hot` TTFT P99 `-36.6%`、高压 `8 RPS` TTFT P90 `-16.5%~-31.8%` 的显著收益，充分印证了整体机制的鲁棒性；② 同时也以实测数据直接证明了“同构快卡写死的固定时间阈值无法无损覆盖跨代慢卡”，自然引出大论文第二部分**跨代异构集群（L40 + 3090）必须采用硬件算力感知的遥测与调度建模**（见 [`docs/research/heterogeneous-gpu-lora-serving.md`](../../docs/research/heterogeneous-gpu-lora-serving.md)）。
+- **遥测新鲜度阈值 `max_report_age_s = 0.5s` 的跨代失配**：在 `L40`（Prefill `~111 us/tok`）上，突发大 Prefill 批次耗时约 `0.3–0.4s`，Guard 的 `stale_report` 回退率仅 **`0–0.2%`**；而在 Prefill 慢 **`2.1×`** 的 `RTX 3090`（`~250 us/tok`）上，突发/高并发大 Prefill 批次耗时经常超过 `0.5s`，导致 Worker 在单步执行完毕前未能上报新心跳，使 Guard 在 Burst 触发 `11.9–16.9%`（`119–169/1000`）、Steady `6.0 RPS` 触发 `7.9–16.5%`、`7.0 / 7.5 RPS` 触发 `17.2–18.4%`（`247–265/1440`）、过载 `8.0 RPS` 触发 `21%`（`301–304/1440`）次 `stale_report` 回退至基础 RWPT。
+- **双重启示**：① 即便在 `8–21%` 高峰决策被 `0.5s` 阈值短暂屏蔽的情况下，三层架构仍能在 `2×/3×3090` 上打出 Burst TTFT P95 `-56.0%`、Steady `6.0 RPS` `production_reference` TTFT P99 `-20.8%`、`low_rank_hot` TTFT P99 `-36.6%`、`7.0 RPS` TTFT P95 `-34.6%`、`7.5 RPS` 紧贴硬件上限下仍守住 `Avg<1s / P90<2s`（TTFT P99 `-15.4%`）以及 `8.0 RPS` TTFT P90 `-16.5%~-31.8%` 的显著收益，充分印证了整体机制的鲁棒性；② 同时也以实测数据直接证明了“同构快卡写死的固定时间阈值无法无损覆盖跨代慢卡”，自然引出大论文第二部分**跨代异构集群（L40 + 3090）必须采用硬件算力感知的遥测与调度建模**（见 [`docs/research/heterogeneous-gpu-lora-serving.md`](../../docs/research/heterogeneous-gpu-lora-serving.md)）。
 
 ### 6.7 `RTX 3090` 复现命令
 
@@ -352,7 +371,10 @@ env -u CUDA_VISIBLE_DEVICES TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSF
 DATASET=/home/hzheng/rankflow-results/datasets_3090/azure_llama2_v2_release1
 TRACE="traces/w02_seed2027_${SCENARIO}_${RATE}rps.jsonl"
 
-# 3) 2×3090 @ 4.0 RPS 弱扩展性 & 3×3090 负载-延迟曲线派生集 (4 RPS / 7 RPS)
+# 3) 2×3090 @ 4.0 RPS 弱扩展性 & 3×3090 负载-延迟曲线派生集 (4.0 / 7.0 / 7.5 RPS)
 DATASET=/home/hzheng/rankflow-results/datasets_3090/azure_llama2_v2_w02_curve_3090
-TRACE=traces/w02_seed2027_production_reference_4rps.jsonl
+TRACE=traces/w02_seed2027_production_reference_7rps.jsonl   # 或 4rps
+# 独立派生 7.5 RPS（保持 curve_3090 清单 SHA-256 不变；0.8× 精确缩放，192.0s / 1440 reqs）
+DATASET_7P5=/home/hzheng/rankflow-results/datasets_3090/azure_llama2_v2_w02_7p5rps_3090
+TRACE_7P5=traces/w02_seed2027_production_reference_7p5rps.jsonl
 ```

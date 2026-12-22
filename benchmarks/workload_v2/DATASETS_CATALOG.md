@@ -142,7 +142,7 @@
 4. **独立实例口径**：不同窗口（`w00/w01/w02`）或不同标签种子（`2027/2028/2029`）构成**不同负载实例**，用于验证跨实例泛化性；与同一轨迹上的重复运行严格区分。
 5. **模型与缓存口径**：LLaMA-2-7B + 100 个逻辑 Adapter（底层复用 3 档原生权重模板，开启 `--cpu-adapter-cache` 仅加速冷启动，回放前执行冷 GPU 缓存复位；关闭前缀缓存）。
 
-### 5.2 正式实验覆盖进度表（截至 2026-12-20）
+### 5.2 正式实验覆盖进度表（截至 2026-12-22）
 
 | 数据集与核心切片 | 硬件 / 显存池 | 已完成正式实验（`performance_result=true`） | 证据目录（`/home/hzheng/rankflow-results/runs/...`） | 论文定稿建议 |
 | :--- | :---: | :--- | :--- | :--- |
@@ -153,6 +153,7 @@
 | **`release1` (`w00 / seed2027 / production_reference / 10rps`)** | 2×L40, `num_token=22000` | ✅ 早期超载区对照（`TC / RF+Guard` 等） | `formal-10rps-nt22000/` | 如需画 `6 / 8 / 10 RPS` 负载曲线，建议在终版 `c947fbf` 统一 `num_token=15000` 重跑 |
 | **`release1` (`balanced` & `low_rank_hot`, `8rps`)** | 2×L40, `15000` | ⬜ 已排入下一步计划（见第 5.4 节） | — | 论文“Rank 分布敏感性”小节首选补跑项 |
 | **`release1` (`w01` 独立窗口)** | 2×L40, `15000` | ⬜ 尚未运行 | — | 可选独立泛化窗口验证 |
+| **`RTX 3090` 跨架构与多卡泛化全套（Burst 3.75 / Steady 3×3 / 曲线 6–7–7.5–8 RPS / 2×3090 弱扩展）** | `2×/3×RTX 3090`, `15000` | ✅ **25/25 组全部通过**（Burst 四组含 `popularity` 消融 + Steady `6.0 RPS` 3×3 Rank 矩阵 + 四点负载-延迟曲线 `6.0/7.0/7.5/8.0 RPS` 三级拐点分离 + `2×3090 @ 4.0 RPS` 弱扩展性对照） | `formal-3x3090-burst-seed2027-3p75rps-gpu123/`<br>`formal-3x3090-steady-w02-{6,balanced-6,lowrank-6,7,7p5,8}rps-gpu123/`<br>`formal-2x3090-steady-w02-4rps-gpu01/` | **跨硬件架构泛化与三级拐点曲线已完备**，详见 [`HETERO_RANK_BURST.md`](HETERO_RANK_BURST.md) 第 6 节（`3×3090 @ 4.0 RPS` 轻载左端点为可选锦上添花） |
 
 ### 5.3 常用复现路径速查
 
@@ -174,9 +175,11 @@ TRACE_BURST=traces/w00_seed2027_hetero_rank_burst_200s_5rps.jsonl
 # 由主集 B 按 4/3 等比拉伸到达时间（5.0 RPS/200s → 3.75 RPS/266.67s，1000 条请求内容/Rank/波次 100% 不变，SHA-256 审计通过）
 # TRACE_BURST_3090=traces/w00_seed2027_hetero_rank_burst_3p75rps.jsonl
 
-# RTX 3090 稳态弱扩展性与负载-延迟曲线派生集（位于 3090 节点 /home/hzheng/rankflow-results/datasets_3090/azure_llama2_v2_w02_curve_3090）
-# 由主集 A w02_seed2027_production_reference_6rps 精确等比缩放生成 4 RPS (360s) 与 7 RPS (205.71s)，1440 条请求内容/Rank 100% 不变
+# RTX 3090 稳态弱扩展性与负载-延迟曲线派生集（位于 3090 节点 /home/hzheng/rankflow-results/datasets_3090/）
+# 1) azure_llama2_v2_w02_curve_3090：由主集 A w02_seed2027_production_reference_6rps 精确等比缩放生成 4 RPS (360s) 与 7 RPS (205.71s)，manifest_sha256=8a277313...
 # TRACE_CURVE_3090=traces/w02_seed2027_production_reference_{4,7}rps.jsonl
+# 2) azure_llama2_v2_w02_7p5rps_3090：独立派生 7.5 RPS (192.0s, 0.8× 精确缩放，与 8rps 误差 2.84e-14)，manifest_sha256=9b65d5ae..., trace_sha256=bd2f4bf6...
+# TRACE_7P5_3090=traces/w02_seed2027_production_reference_7p5rps.jsonl
 ```
 
 ### 5.4 稳态 Rank 分布敏感性实验进度与说明
