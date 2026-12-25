@@ -142,13 +142,14 @@
 4. **独立实例口径**：不同窗口（`w00/w01/w02`）或不同标签种子（`2027/2028/2029`）构成**不同负载实例**，用于验证跨实例泛化性；与同一轨迹上的重复运行严格区分。
 5. **模型与缓存口径**：LLaMA-2-7B + 100 个逻辑 Adapter（底层复用 3 档原生权重模板，开启 `--cpu-adapter-cache` 仅加速冷启动，回放前执行冷 GPU 缓存复位；关闭前缀缓存）。
 
-### 5.2 正式实验覆盖进度表（截至 2026-12-22）
+### 5.2 正式实验覆盖进度表（截至 2026-12-25，共 58 组 `formal-*` 正式通过实验）
 
 | 数据集与核心切片 | 硬件 / 显存池 | 已完成正式实验（`performance_result=true`） | 证据目录（`/home/hzheng/rankflow-results/runs/...`） | 论文定稿建议 |
 | :--- | :---: | :--- | :--- | :--- |
 | **`hetero_rank_burst_200s` (`seed 2027`)** | 2×L40, `num_token=15000` | ✅ 完整五组（`RR / TC / RF / RF+Guard / RF+Guard+Conflict`）+ 收口同卡对照（GPU `0,2`）+ KV 磁铁反证消融 + QPS 热度复制对照（`popularity`） | `formal-hetero-burst-seed2027/`<br>`formal-hetero-burst-seed2027-final-gpu02/`<br>`formal-popularity-ablation-gpu01/` | **主消融表已完备**（可按需再补 1 组干净同日 `conflict` 与稳态 `popularity`） |
 | **`hetero_rank_burst_200s` (`seed 2028`)** | 2×L40 (GPU `0,1`), `15000` | ✅ 已完成三组同卡公平对照（`TC / RF+Guard / RF+Guard+Conflict`，提交 `0827968`，全部 `1000/1000`） | `formal-hetero-burst-seed2028-gpu01/` | 已与 `seed 2027` 相互印证；结果已归档至 [`HETERO_RANK_BURST.md`](HETERO_RANK_BURST.md) 第 5.4 节 |
-| **`hetero_rank_burst_200s` (`seed 2029`)** | 2×L40, `15000` | ⬜ 尚未运行 | — | 建议补齐 `TC / RF / RF+Guard / RF+Guard+Conflict` 凑齐 3 种子 |
+| **`hetero_rank_burst_200s` (`seed 2029`)** | 2×L40 (GPU `0,1`), `15000` | ✅ 已完成三组同卡公平对照（`TC / RF+Guard / RF+Guard+Conflict`，提交 `ed267db`，全部 `1000/1000`） | `formal-hetero-burst-seed2029-gpu01/` | 已与 `seed 2027/2028` 汇总为三随机种子均值与波动范围（7 项长尾指标严格单调），详见 [`HETERO_RANK_BURST.md`](HETERO_RANK_BURST.md) 第 5.4 节 |
+| **`2×L40` 空间敏感性（`nt=30000`）与 $w_2/C$ 耦合对照（`seed 2027`）** | 2×L40 (GPU `0,1`), `30000 / 15000` | ✅ 已完成 4 组正式实验（`num_token=30,000` 完整三组消融 `TC / RF+Guard / RF+Guard+Conflict` + `C=21050, w2=0.4` 耦合实证，提交 `ed267db`，全部 `1000/1000`） | `formal-sensitivity-l40-gpu01/` | 驳斥“人为显存饥饿”质疑（30k 下 P99 降 `-83.6%` / Max 降 `-78.1%`）并实证 $w_2/C$ 耦合（衔接第二部分绝对时间路由），详见 [`HETERO_RANK_BURST.md`](HETERO_RANK_BURST.md) 第 5.6 节 |
 | **`release1` (`w02 / seed2027 / production_reference / 8rps`)** | 2×L40 (GPU `0,2`), `15000` | ✅ 同日同卡三组公平对照（`TC / RF+Guard / RF+Guard+Conflict`，提交 `c947fbf`） | `formal-8rps-w02-nt15000-gpu02/` | **稳态主对照表已完备**（可按需补跑 `RR` 与 `RF` 凑齐五组） |
 | **`release1` (`w00 / seed2027 / production_reference / 10rps`)** | 2×L40, `num_token=22000` | ✅ 早期超载区对照（`TC / RF+Guard` 等） | `formal-10rps-nt22000/` | 如需画 `6 / 8 / 10 RPS` 负载曲线，建议在终版 `c947fbf` 统一 `num_token=15000` 重跑 |
 | **`release1` (`balanced` & `low_rank_hot`, `8rps`)** | 2×L40, `15000` | ⬜ 已排入下一步计划（见第 5.4 节） | — | 论文“Rank 分布敏感性”小节首选补跑项 |
