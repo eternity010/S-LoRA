@@ -27,6 +27,7 @@ DEFAULT_WINDOW_S = 4.0
 DEFAULT_POPULARITY_MIN_COUNT = 4  # 1.0 req/s in 4.0s sliding window (QPS popularity baseline)
 # dLoRA-Style baseline defaults (EngineManager.migration_schedule & find_best_lora_weight_schedule)
 DEFAULT_DLORA_DEMAND_WINDOW_S = 10.0
+DEFAULT_DLORA_REBALANCE_INTERVAL_S = 4.0
 DEFAULT_DLORA_KV_UTIL_THRESHOLD = 0.90
 DEFAULT_DLORA_REQ_IMBALANCE_THRESHOLD = 4.0
 DEFAULT_COMPUTE_DEADBAND = 0.4
@@ -131,6 +132,7 @@ class ConflictReplicaController:
         inflight_timeout_s: float = DEFAULT_INFLIGHT_TIMEOUT_S,
         popularity_min_count: int = DEFAULT_POPULARITY_MIN_COUNT,
         dlora_demand_window_s: float = DEFAULT_DLORA_DEMAND_WINDOW_S,
+        dlora_rebalance_interval_s: float = DEFAULT_DLORA_REBALANCE_INTERVAL_S,
         dlora_kv_util_threshold: float = DEFAULT_DLORA_KV_UTIL_THRESHOLD,
         dlora_req_imbalance_threshold: float = DEFAULT_DLORA_REQ_IMBALANCE_THRESHOLD,
     ):
@@ -168,6 +170,8 @@ class ConflictReplicaController:
             raise ValueError(f'Invalid popularity_min_count: {popularity_min_count}')
         if dlora_demand_window_s <= 0:
             raise ValueError(f'Invalid dlora_demand_window_s: {dlora_demand_window_s}')
+        if dlora_rebalance_interval_s < 0:
+            raise ValueError(f'Invalid dlora_rebalance_interval_s: {dlora_rebalance_interval_s}')
         if not (0.0 < dlora_kv_util_threshold <= 1.0):
             raise ValueError(f'Invalid dlora_kv_util_threshold: {dlora_kv_util_threshold}')
         if dlora_req_imbalance_threshold <= 0:
@@ -207,6 +211,7 @@ class ConflictReplicaController:
         self.inflight_timeout_s = float(inflight_timeout_s)
         self.popularity_min_count = int(popularity_min_count)
         self.dlora_demand_window_s = float(dlora_demand_window_s)
+        self.dlora_rebalance_interval_s = float(dlora_rebalance_interval_s)
         self.dlora_kv_util_threshold = float(dlora_kv_util_threshold)
         self.dlora_req_imbalance_threshold = float(dlora_req_imbalance_threshold)
 
@@ -253,6 +258,7 @@ class ConflictReplicaController:
         self.inflight_expired_count = 0
         self.dlora_kv_triggers = 0
         self.dlora_req_triggers = 0
+        self._last_dlora_rebalance_at = -1e9
 
     def get_stats(self) -> dict:
         stats = {
@@ -290,6 +296,7 @@ class ConflictReplicaController:
             stats['popularity_qps_threshold'] = self.popularity_min_count / self.window_s
         elif self.mode == 'dlora':
             stats['dlora_demand_window_s'] = self.dlora_demand_window_s
+            stats['dlora_rebalance_interval_s'] = self.dlora_rebalance_interval_s
             stats['dlora_kv_util_threshold'] = self.dlora_kv_util_threshold
             stats['dlora_req_imbalance_threshold'] = self.dlora_req_imbalance_threshold
             stats['dlora_kv_triggers'] = self.dlora_kv_triggers
@@ -708,6 +715,10 @@ class ConflictReplicaController:
         if total_arrivals == 0:
             return None
 
+        # Global periodic rebalance cadence (mirrors dLoRA EngineManager.run_loop interval)
+        if (now - self._last_dlora_rebalance_at) < self.dlora_rebalance_interval_s:
+            return None
+
         healthy_states = {
             wid: st for wid, st in worker_states.items()
             if st is not None and getattr(st, 'is_healthy', True)
@@ -771,6 +782,8 @@ class ConflictReplicaController:
             expected_share = count / total_arrivals
             replica_share = len(cand_cached) / total_replicas
             share_deficit = expected_share - replica_share
+            if share_deficit <= 0.0:
+                continue
             rank = self._get_rank(cand_ad)
             adapter_cells = 4 * rank
             latest_ts = win[-1]
@@ -857,6 +870,7 @@ class ConflictReplicaController:
             best_candidate['adapter_cells'],
         )
         self._cooldown_until[win_key] = now + self.cooldown_s
+        self._last_dlora_rebalance_at = now
 
         self.dispatched_preloads += 1
         self.dispatched_by_rank[best_candidate['rank']] += 1

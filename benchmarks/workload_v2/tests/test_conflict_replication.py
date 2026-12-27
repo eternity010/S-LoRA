@@ -895,7 +895,8 @@ def test_dlora_style_replication_dual_triggers_and_share_deficit():
         num_workers=2, mode='dlora', routing_capacity=4.0, w1=1.0, w2=0.4,
         max_lora_ratio=0.2, lora_ranks={'hot_r128': 128, 'hot_r16': 16},
         cooldown_s=3.0, protection_sec=8.0,
-        dlora_demand_window_s=10.0, dlora_kv_util_threshold=0.90, dlora_req_imbalance_threshold=4.0,
+        dlora_demand_window_s=10.0, dlora_rebalance_interval_s=4.0,
+        dlora_kv_util_threshold=0.90, dlora_req_imbalance_threshold=4.0,
     )
     t0 = 900.0
     # 1. Balanced workers (req 4 vs 4, pool 50% vs 50%) -> neither dLoRA trigger fires
@@ -948,9 +949,17 @@ def test_dlora_style_replication_dual_triggers_and_share_deficit():
     assert act['has_mem_conflict'] is False
     assert ctl.dlora_req_triggers == 1
 
-    # 3. Trigger by coarse 90% KV pool threshold even when request counts are equal (6 vs 6),
-    # and target W1 has tight KV headroom (< 2048) that conflict mode would block!
-    t2 = t0 + 1.0
+    # 2b. Within global rebalance interval (4.0s), dLoRA must NOT spam back-to-back preloads
+    t_spam = t1 + 0.2
+    s0.worker_report_time = s1.worker_report_time = t_spam
+    assert ctl.record_routing_decision(
+        adapter_dir='hot_r128', request_rwpt=3000.0, selected_worker=0,
+        worker_states={0: s0, 1: s1}, adapter_to_workers=a2w, now=t_spam,
+    ) is None
+
+    # 3. After global rebalance interval elapses (t2 = t1 + 4.5s), trigger by coarse 90% KV pool
+    # threshold even when request counts are equal (6 vs 6), and target W1 has tight KV (< 2048)!
+    t2 = t1 + 4.5
     s0.queue_length = 6
     s1.queue_length = 6
     s0.pool_used_ratio = 0.92
@@ -971,6 +980,7 @@ def test_dlora_style_replication_dual_triggers_and_share_deficit():
 
     stats = ctl.get_stats()
     assert stats['mode'] == 'dlora'
+    assert stats['dlora_rebalance_interval_s'] == pytest.approx(4.0)
     assert stats['dlora_kv_triggers'] == 1
     assert stats['dlora_req_triggers'] == 1
     assert stats['dispatched_preloads'] == 2
