@@ -47,7 +47,7 @@ if __name__ == "__main__":
     parser.add_argument("--routing-w3", type=float, default=0.0,
                         help="Rank 不匹配惩罚权重，用于 rank 感知路由 (默认: 0.0，禁用)")
     parser.add_argument("--load-metric", type=str, default="rwpt",
-                        choices=["queue_length", "token_count", "token_count_active", "rwpt", "rwpt_active"],
+                        choices=["queue_length", "active_requests", "token_count", "token_count_active", "rwpt", "rwpt_active"],
                         help="负载度量类型 (默认: rwpt)")
     parser.add_argument("--default-lora-rank", type=int, default=16,
                         help="未知 adapter 的默认 LoRA rank (默认: 16)")
@@ -71,8 +71,8 @@ if __name__ == "__main__":
     
     # 第 3 层：动态 LoRA 多副本参数
     parser.add_argument("--replication-mode", type=str, default="off",
-                        choices=["off", "conflict", "popularity"],
-                        help="Dynamic LoRA replication mode: 'off' (default), 'conflict', or 'popularity' (QPS baseline)")
+                        choices=["off", "conflict", "popularity", "dlora"],
+                        help="Dynamic LoRA replication mode: 'off' (default), 'conflict', 'popularity' (QPS baseline), or 'dlora' (dLoRA-style baseline)")
     parser.add_argument("--enable-replication", action="store_true",
                         help="向后兼容开关：等价于 --replication-mode conflict (默认: 禁用)")
     parser.add_argument("--cooldown-sec", type=float, default=3.0,

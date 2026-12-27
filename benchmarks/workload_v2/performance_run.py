@@ -148,7 +148,7 @@ def check_snapshot(stats, config, plan, run_id, barrier_wall, *, expected_count,
     if 'capacity' in routing:
         require(finite(routing['capacity']) and routing['capacity'] > 0,
                 'Server pressure capacity is invalid')
-        if config.routing_capacity is not None and config.load_metric in ('rwpt', 'rwpt_active'):
+        if config.routing_capacity is not None and config.load_metric in ('rwpt', 'rwpt_active', 'active_requests'):
             require(routing['capacity'] == config.routing_capacity,
                     'Server pressure capacity differs')
     else:

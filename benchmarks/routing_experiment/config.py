@@ -44,10 +44,10 @@ class ExperimentConfig:
     routing_capacity: Optional[float] = None  # Calibrated RWPT pressure capacity
     
     # Load metric ablation
-    load_metric: str = "rwpt"  # queue_length | token_count[_active] | rwpt[_active]
+    load_metric: str = "rwpt"  # queue_length | active_requests | token_count[_active] | rwpt[_active]
     profiled_rank_beta: float = 0.00845  # Offline-profiled rank-cost coefficient
     resource_routing_mode: str = "off"  # off | guard | tiered
-    replication_mode: str = "off"  # off | conflict | popularity
+    replication_mode: str = "off"  # off | conflict | popularity | dlora
     
     # Hot adapter replication
     enable_replication: bool = False  # 是否启用主动复制
@@ -126,7 +126,7 @@ class ExperimentConfig:
             raise ValueError("routing_capacity must be finite and positive or None")
         
         if self.load_metric not in (
-            "queue_length", "token_count", "token_count_active", "rwpt", "rwpt_active"
+            "queue_length", "active_requests", "token_count", "token_count_active", "rwpt", "rwpt_active"
         ):
             raise ValueError(f"Invalid load_metric: {self.load_metric}")
 
@@ -134,7 +134,7 @@ class ExperimentConfig:
             raise ValueError(f"Invalid resource_routing_mode: {self.resource_routing_mode}")
         if self.resource_routing_mode != "off" and self.routing_strategy != "adapter-aware":
             raise ValueError("resource_routing_mode requires routing_strategy='adapter-aware'")
-        if self.replication_mode not in ("off", "conflict", "popularity"):
+        if self.replication_mode not in ("off", "conflict", "popularity", "dlora"):
             raise ValueError(f"Invalid replication_mode: {self.replication_mode}")
         if self.replication_mode != "off" and self.routing_strategy != "adapter-aware":
             raise ValueError("replication_mode requires routing_strategy='adapter-aware'")

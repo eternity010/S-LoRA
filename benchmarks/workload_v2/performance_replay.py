@@ -53,7 +53,7 @@ def prepare_plan(dataset, trace_name, gpu_ids='0,1', *, routing_strategy='adapte
             f'Invalid resource_routing_mode: {resource_routing_mode}')
     require(resource_routing_mode == 'off' or routing_strategy == 'adapter-aware',
             'resource_routing_mode requires routing_strategy="adapter-aware"')
-    require(replication_mode in ('off', 'conflict', 'popularity'),
+    require(replication_mode in ('off', 'conflict', 'popularity', 'dlora'),
             f'Invalid replication_mode: {replication_mode}')
     require(replication_mode == 'off' or routing_strategy == 'adapter-aware',
             'replication_mode requires routing_strategy="adapter-aware"')
@@ -358,7 +358,7 @@ def main(argv=None):
     parser.add_argument('--trace', default=functional_replay.DEFAULT_TRACE)
     parser.add_argument('--gpu-ids', default='0,1')
     parser.add_argument('--routing-strategy', choices=('round-robin', 'adapter-aware'), default='adapter-aware')
-    parser.add_argument('--load-metric', choices=('queue_length', 'token_count', 'token_count_active', 'rwpt', 'rwpt_active'),
+    parser.add_argument('--load-metric', choices=('queue_length', 'active_requests', 'token_count', 'token_count_active', 'rwpt', 'rwpt_active'),
                         default='rwpt_active')
     parser.add_argument('--beta', type=float, default=0.00954)
     parser.add_argument('--w1', type=float, default=1.0)
@@ -372,8 +372,8 @@ def main(argv=None):
                         help='Calibrated RWPT pressure capacity; legacy default uses batch_max_tokens')
     parser.add_argument('--resource-routing-mode', choices=('off', 'guard', 'tiered'), default='off',
                         help='Production unified-pool admission-risk routing mode (default: off)')
-    parser.add_argument('--replication-mode', choices=('off', 'conflict', 'popularity'), default='off',
-                        help='Production dynamic LoRA replication mode: off (default), conflict, or popularity (QPS baseline)')
+    parser.add_argument('--replication-mode', choices=('off', 'conflict', 'popularity', 'dlora'), default='off',
+                        help='Production dynamic LoRA replication mode: off (default), conflict, popularity (QPS baseline), or dlora (dLoRA-style baseline)')
     parser.add_argument('--cpu-adapter-cache', action='store_true',
                         help='Experimental CPU weight preparation reuse; default off, falls back on cache errors')
     mode = parser.add_mutually_exclusive_group(required=True)

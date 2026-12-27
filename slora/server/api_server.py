@@ -632,8 +632,8 @@ def main():
     parser.add_argument("--routing-capacity", type=float, default=None,
                         help="RWPT pressure capacity; defaults to batch_max_tokens for compatibility")
     parser.add_argument("--load-metric", type=str, default="rwpt",
-                        choices=["queue_length", "token_count", "token_count_active", "rwpt", "rwpt_active"],
-                        help="负载度量类型: queue_length (仅队列长度), "
+                        choices=["queue_length", "active_requests", "token_count", "token_count_active", "rwpt", "rwpt_active"],
+                        help="负载度量类型: queue_length (未归一化队列长度), active_requests (dLoRA-style 归一化活跃+排队请求数), "
                              "token_count (waiting token), token_count_active (waiting + active token), "
                              "rwpt (rank 加权 waiting token, 默认), rwpt_active (rank 加权 waiting + active token)")
     parser.add_argument("--resource-routing-mode", type=str, default="off",
@@ -642,8 +642,8 @@ def main():
 
     # 第 3 层：动态 LoRA 多副本参数
     parser.add_argument("--replication-mode", type=str, default="off",
-                        choices=["off", "conflict", "popularity"],
-                        help="Dynamic LoRA replication mode: 'off' (default), 'conflict', or 'popularity' (QPS baseline)")
+                        choices=["off", "conflict", "popularity", "dlora"],
+                        help="Dynamic LoRA replication mode: 'off' (default), 'conflict', 'popularity' (QPS baseline), or 'dlora' (dLoRA-style baseline)")
     parser.add_argument("--enable-replication", action="store_true",
                         help="向后兼容开关：等价于 --replication-mode conflict (默认: 禁用)")
     parser.add_argument("--cooldown-sec", type=float, default=3.0,

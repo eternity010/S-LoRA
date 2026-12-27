@@ -197,6 +197,8 @@ class AdapterAwareRouter:
         metric = metric or self.config.load_metric
         if metric in ('rwpt', 'rwpt_active'):
             return self.config.rwpt_capacity
+        if metric == 'active_requests':
+            return self.config.active_requests_capacity
         return float(self.config.batch_max_tokens)
     
     def calculate_score(self, worker_id: int, adapter_dir: str) -> float:
@@ -238,6 +240,17 @@ class AdapterAwareRouter:
             # Variant A: 仅队列长度（基线，无 Capacity 归一化）
             load_value = self.config.w2 * state.queue_length
             logger.debug(f"Worker {worker_id} queue_length mode: queue={state.queue_length}")
+
+        elif metric == 'active_requests':
+            # dLoRA-Style baseline: total active + prefilling + waiting (+ optimistic in-flight)
+            # request count normalized by request capacity, rank-blind and prompt-length-blind.
+            req_count = float(state.queue_length)
+            load_pressure = req_count / capacity if capacity > 0 else 0.0
+            load_value = self.config.w2 * load_pressure
+            logger.debug(
+                f"Worker {worker_id} active_requests (dLoRA-style): req_count={req_count}, "
+                f"capacity={capacity:.2f}, load_pressure={load_pressure:.4f}"
+            )
 
         elif metric == 'token_count':
             # Variant B: token 级负载，仅 prefill token（无 rank 加权，无 decode 折算）

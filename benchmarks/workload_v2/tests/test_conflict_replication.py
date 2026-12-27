@@ -840,5 +840,168 @@ def test_popularity_baseline_config_and_rank_agnostic_qps_ranking():
     assert act['window_count'] == 5
 
 
+def test_dlora_style_active_requests_routing_metric_and_capacity():
+    """Verify --load-metric active_requests scores workers by normalized total request count (rank-blind)."""
+    from slora.server.router.adapter_aware_router import AdapterAwareRouter
+    from slora.server.router.dispatch_tracker import DispatchTracker
+    from slora.server.router.worker_state import RoutingConfig
+
+    cfg_default = RoutingConfig(strategy='adapter-aware', w1=1.0, w2=0.4, load_metric='active_requests')
+    assert cfg_default.active_requests_capacity == pytest.approx(4.0)
+
+    cfg = RoutingConfig(
+        strategy='adapter-aware', w1=1.0, w2=0.4, load_metric='active_requests', routing_capacity=4.0
+    )
+    router = AdapterAwareRouter(num_workers=2, config=cfg)
+    assert router.capacity_for_metric('active_requests') == pytest.approx(4.0)
+
+    # Worker 0 caches hot_r128 with 12 active+waiting requests; Worker 1 is cold with 0 requests.
+    # Score(W0) = 1.0 - 0.4*(12/4) = -0.2 < Score(W1) = 0.0 -> breaks affinity at delta_req > 10.
+    router.worker_states[0] = make_worker_state(0, cached_adapters={'hot_r128'}, active_rwpt=0.0)
+    router.worker_states[0].queue_length = 12
+    router.worker_states[1] = make_worker_state(1, cached_adapters=set(), active_rwpt=99999.0)
+    router.worker_states[1].queue_length = 0
+    assert router.calculate_score(0, 'hot_r128') == pytest.approx(-0.2)
+    assert router.calculate_score(1, 'hot_r128') == pytest.approx(0.0)
+    # Even though Worker 1 has huge active_rwpt, active_requests is rank/RWPT-blind and picks W1!
+    assert router.select_worker('hot_r128') == 1
+
+    # When delta_req <= 10 (e.g. 8 vs 0), Score(W0) = 1.0 - 0.8 = 0.2 > 0.0 -> keeps cache affinity!
+    router.worker_states[0].queue_length = 8
+    assert router.select_worker('hot_r128') == 0
+
+    # Verify DispatchTracker merges optimistic in-flight request count into queue_length
+    tracker = DispatchTracker(num_workers=2, epoch='ep-dlora')
+    rep0 = make_worker_state(0, cached_adapters={'hot_r128'}, active_rwpt=0.0)
+    rep0.queue_length = 5
+    rep0.routing_epoch = 'ep-dlora'
+    rep0.report_seq = 1
+    rep0.ack_dispatch_seq = 0
+    assert tracker.accept_report(rep0)
+    tracker.reserve(0, 'req-1', raw_tokens=1000, rwpt_tokens=2000)
+    tracker.reserve(0, 'req-2', raw_tokens=1000, rwpt_tokens=2000)
+    eff = tracker.effective_state(0, 'active_requests')
+    assert eff.queue_length == 7
+    assert eff.optimistic_request_count == 2
+
+
+def test_dlora_style_replication_dual_triggers_and_share_deficit():
+    """Verify --replication-mode dlora mirrors dLoRA's 90% KV + req-imbalance triggers and share-deficit selection."""
+    validate_replication_mode('dlora', 'adapter-aware')
+    with pytest.raises(ValueError, match='adapter-aware'):
+        validate_replication_mode('dlora', 'round-robin')
+
+    ctl = ConflictReplicaController(
+        num_workers=2, mode='dlora', routing_capacity=4.0, w1=1.0, w2=0.4,
+        max_lora_ratio=0.2, lora_ranks={'hot_r128': 128, 'hot_r16': 16},
+        cooldown_s=3.0, protection_sec=8.0,
+        dlora_demand_window_s=10.0, dlora_kv_util_threshold=0.90, dlora_req_imbalance_threshold=4.0,
+    )
+    t0 = 900.0
+    # 1. Balanced workers (req 4 vs 4, pool 50% vs 50%) -> neither dLoRA trigger fires
+    s0 = make_worker_state(
+        0, cached_adapters={'hot_r128', 'hot_r16'}, report_time=t0,
+        snapshot=make_snapshot(resident_adapter_cells={'hot_r128': 512, 'hot_r16': 64}, kv_live_cells=6000),
+    )
+    s0.queue_length = 4
+    s0.pool_used_ratio = 0.50
+    s1 = make_worker_state(
+        1, cached_adapters=set(), report_time=t0,
+        snapshot=make_snapshot(resident_adapter_cells={}, kv_live_cells=6000),
+    )
+    s1.queue_length = 4
+    s1.pool_used_ratio = 0.50
+    a2w = {'hot_r128': {0}, 'hot_r16': {0}}
+
+    # Feed 4 arrivals for hot_r16 and 2 arrivals for hot_r128 while balanced -> no dispatch
+    for k in range(4):
+        s0.worker_report_time = s1.worker_report_time = t0 + 0.05 * k
+        assert ctl.record_routing_decision(
+            adapter_dir='hot_r16', request_rwpt=500.0, selected_worker=0,
+            worker_states={0: s0, 1: s1}, adapter_to_workers=a2w, now=t0 + 0.05 * k,
+        ) is None
+    for k in range(2):
+        s0.worker_report_time = s1.worker_report_time = t0 + 0.3 + 0.05 * k
+        assert ctl.record_routing_decision(
+            adapter_dir='hot_r128', request_rwpt=3000.0, selected_worker=0,
+            worker_states={0: s0, 1: s1}, adapter_to_workers=a2w, now=t0 + 0.3 + 0.05 * k,
+        ) is None
+    assert ctl.dispatched_preloads == 0
+
+    # 2. Trigger by request-count imbalance: W0=12 vs W1=2 (12 - 7 = 5 >= 4.0)
+    # Even though hot_r128 has 6x higher RWPT, hot_r16 has higher request share (4/7 vs 3/7)
+    # with identical replica share (1/2) -> rank-blind share deficit MUST select hot_r16!
+    t1 = t0 + 0.5
+    s0.queue_length = 12
+    s1.queue_length = 2
+    s0.worker_report_time = s1.worker_report_time = t1
+    act = ctl.record_routing_decision(
+        adapter_dir='hot_r128', request_rwpt=3000.0, selected_worker=0,
+        worker_states={0: s0, 1: s1}, adapter_to_workers=a2w, now=t1,
+    )
+    assert act is not None
+    assert act['adapter_dir'] == 'hot_r16'
+    assert act['worker_id'] == 1
+    assert act['kv_headroom_cells'] == 0
+    assert act['singleton_min_idle_sec'] == 0.0
+    assert act['redundant_adapters'] is None
+    assert act['has_mem_conflict'] is False
+    assert ctl.dlora_req_triggers == 1
+
+    # 3. Trigger by coarse 90% KV pool threshold even when request counts are equal (6 vs 6),
+    # and target W1 has tight KV headroom (< 2048) that conflict mode would block!
+    t2 = t0 + 1.0
+    s0.queue_length = 6
+    s1.queue_length = 6
+    s0.pool_used_ratio = 0.92
+    s1.pool_used_ratio = 0.86
+    s1.resource_snapshot = make_snapshot(resident_adapter_cells={'hot_r16': 64}, kv_live_cells=12800)
+    s1.cached_adapters = {'hot_r16'}
+    a2w = {'hot_r128': {0}, 'hot_r16': {0, 1}}
+    s0.worker_report_time = s1.worker_report_time = t2
+    act2 = ctl.record_routing_decision(
+        adapter_dir='hot_r128', request_rwpt=3000.0, selected_worker=0,
+        worker_states={0: s0, 1: s1}, adapter_to_workers=a2w, now=t2,
+    )
+    assert act2 is not None
+    assert act2['adapter_dir'] == 'hot_r128'
+    assert act2['worker_id'] == 1
+    assert act2['has_mem_conflict'] is True
+    assert ctl.dlora_kv_triggers == 1
+
+    stats = ctl.get_stats()
+    assert stats['mode'] == 'dlora'
+    assert stats['dlora_kv_triggers'] == 1
+    assert stats['dlora_req_triggers'] == 1
+    assert stats['dispatched_preloads'] == 2
+    assert stats['dispatched_by_rank'] == {'16': 1, '128': 1}
+
+
+def test_dlora_style_experiment_config_and_cli_args():
+    """Verify ExperimentConfig accepts active_requests + dlora and emits exact server CLI flags."""
+    cfg = ExperimentConfig(
+        routing_strategy='adapter-aware',
+        alpha=1.0,
+        req_rate=5.0,
+        duration=200,
+        num_adapters=100,
+        num_workers=2,
+        gpu_ids='0,1',
+        num_token=15000,
+        load_metric='active_requests',
+        routing_w1=1.0,
+        routing_w2=0.4,
+        routing_capacity=4.0,
+        resource_routing_mode='off',
+        replication_mode='dlora',
+    )
+    cfg.validate()
+    srv_args = cfg.to_server_args()
+    assert srv_args[srv_args.index('--load-metric') + 1] == 'active_requests'
+    assert srv_args[srv_args.index('--routing-capacity') + 1] == '4.0'
+    assert srv_args[srv_args.index('--replication-mode') + 1] == 'dlora'
+
+
+
 
 

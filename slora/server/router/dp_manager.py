@@ -541,6 +541,8 @@ class DataParallelRouterManager:
         for wid, state in sorted(self.router.worker_states.items()):
             if load_metric == 'queue_length':
                 load_pressure = state.queue_length
+            elif load_metric == 'active_requests':
+                load_pressure = state.queue_length / capacity if capacity > 0 else 0.0
             elif load_metric == 'token_count':
                 load_pressure = state.pending_raw_tokens / capacity if capacity > 0 else 0.0
             elif load_metric == 'token_count_active':
@@ -1618,7 +1620,9 @@ class DataParallelRouterManager:
                                  replication_mode=getattr(self, '_replication_mode', 'off'),
                                  capacity=(config.rwpt_capacity
                                            if config.load_metric in ('rwpt', 'rwpt_active')
-                                           else float(config.batch_max_tokens))),
+                                           else (config.active_requests_capacity
+                                                 if config.load_metric == 'active_requests'
+                                                 else float(config.batch_max_tokens)))),
                     workers=workers)
 
     def _write_stats_file(self, stats_file: str = "/tmp/slora_routing_stats.json") -> None:

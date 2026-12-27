@@ -355,11 +355,14 @@ class RoutingConfig:
     batch_max_tokens: int = 1000       # 单次 prefill 批次上限
     routing_capacity: Optional[float] = None  # Calibrated RWPT pressure capacity
     # Load metric ablation
-    load_metric: str = 'rwpt'          # 负载度量: queue_length | token_count[_active] | rwpt[_active]
-    
+    load_metric: str = 'rwpt'          # 负载度量: queue_length | active_requests | token_count[_active] | rwpt[_active]
+
+    DEFAULT_ACTIVE_REQUESTS_CAPACITY = 4.0
+
     # 有效的 load_metric 取值
     VALID_LOAD_METRICS = (
         'queue_length',
+        'active_requests',
         'token_count',
         'token_count_active',
         'rwpt',
@@ -423,6 +426,12 @@ class RoutingConfig:
         """Return the RWPT normalization capacity, preserving legacy defaults."""
         return float(self.routing_capacity if self.routing_capacity is not None
                      else self.batch_max_tokens)
+
+    @property
+    def active_requests_capacity(self) -> float:
+        """Return request-count normalization capacity for dLoRA-style active_requests routing."""
+        return float(self.routing_capacity if self.routing_capacity is not None
+                     else self.DEFAULT_ACTIVE_REQUESTS_CAPACITY)
     
     def to_dict(self) -> dict:
         """转换为字典格式"""

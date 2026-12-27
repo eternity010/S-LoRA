@@ -20,11 +20,15 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 
 PROTOCOL = 'conflict-replication-v1'
-REPLICATION_MODES = ('off', 'conflict', 'popularity')
+REPLICATION_MODES = ('off', 'conflict', 'popularity', 'dlora')
 
 # 6.6 finalized default parameters
 DEFAULT_WINDOW_S = 4.0
 DEFAULT_POPULARITY_MIN_COUNT = 4  # 1.0 req/s in 4.0s sliding window (QPS popularity baseline)
+# dLoRA-Style baseline defaults (EngineManager.migration_schedule & find_best_lora_weight_schedule)
+DEFAULT_DLORA_DEMAND_WINDOW_S = 10.0
+DEFAULT_DLORA_KV_UTIL_THRESHOLD = 0.90
+DEFAULT_DLORA_REQ_IMBALANCE_THRESHOLD = 4.0
 DEFAULT_COMPUTE_DEADBAND = 0.4
 DEFAULT_MEM_CONFLICT_WEIGHT = 1.0
 DEFAULT_MIN_CONFLICT_COUNT = 2
@@ -126,6 +130,9 @@ class ConflictReplicaController:
         protection_sec: float = DEFAULT_PROTECTION_SEC,
         inflight_timeout_s: float = DEFAULT_INFLIGHT_TIMEOUT_S,
         popularity_min_count: int = DEFAULT_POPULARITY_MIN_COUNT,
+        dlora_demand_window_s: float = DEFAULT_DLORA_DEMAND_WINDOW_S,
+        dlora_kv_util_threshold: float = DEFAULT_DLORA_KV_UTIL_THRESHOLD,
+        dlora_req_imbalance_threshold: float = DEFAULT_DLORA_REQ_IMBALANCE_THRESHOLD,
     ):
         validate_replication_mode(mode)
         if mode == 'off':
@@ -159,6 +166,12 @@ class ConflictReplicaController:
             raise ValueError(f'Invalid protection_sec: {protection_sec}')
         if popularity_min_count < 1:
             raise ValueError(f'Invalid popularity_min_count: {popularity_min_count}')
+        if dlora_demand_window_s <= 0:
+            raise ValueError(f'Invalid dlora_demand_window_s: {dlora_demand_window_s}')
+        if not (0.0 < dlora_kv_util_threshold <= 1.0):
+            raise ValueError(f'Invalid dlora_kv_util_threshold: {dlora_kv_util_threshold}')
+        if dlora_req_imbalance_threshold <= 0:
+            raise ValueError(f'Invalid dlora_req_imbalance_threshold: {dlora_req_imbalance_threshold}')
 
         self.mode = mode
         self.num_workers = int(num_workers)
@@ -193,6 +206,9 @@ class ConflictReplicaController:
         self.protection_sec = float(protection_sec)
         self.inflight_timeout_s = float(inflight_timeout_s)
         self.popularity_min_count = int(popularity_min_count)
+        self.dlora_demand_window_s = float(dlora_demand_window_s)
+        self.dlora_kv_util_threshold = float(dlora_kv_util_threshold)
+        self.dlora_req_imbalance_threshold = float(dlora_req_imbalance_threshold)
 
         self.reset_stats()
 
@@ -235,6 +251,8 @@ class ConflictReplicaController:
         self.dispatched_by_worker: Counter = Counter()
         self.skip_reasons: Counter = Counter()
         self.inflight_expired_count = 0
+        self.dlora_kv_triggers = 0
+        self.dlora_req_triggers = 0
 
     def get_stats(self) -> dict:
         stats = {
@@ -270,6 +288,12 @@ class ConflictReplicaController:
         if self.mode == 'popularity':
             stats['popularity_min_count'] = self.popularity_min_count
             stats['popularity_qps_threshold'] = self.popularity_min_count / self.window_s
+        elif self.mode == 'dlora':
+            stats['dlora_demand_window_s'] = self.dlora_demand_window_s
+            stats['dlora_kv_util_threshold'] = self.dlora_kv_util_threshold
+            stats['dlora_req_imbalance_threshold'] = self.dlora_req_imbalance_threshold
+            stats['dlora_kv_triggers'] = self.dlora_kv_triggers
+            stats['dlora_req_triggers'] = self.dlora_req_triggers
         return stats
 
     def _get_rank(self, adapter_dir: str) -> int:
@@ -628,6 +652,236 @@ class ConflictReplicaController:
             'rank': winner['rank'],
         }
 
+    @staticmethod
+    def _worker_pool_ratio(state) -> float:
+        """Return unified pool utilization ratio in [0, 1] for coarse dLoRA 90% KV trigger."""
+        ratio = float(getattr(state, 'pool_used_ratio', 0.0) or 0.0)
+        snap = getattr(state, 'resource_snapshot', None)
+        if snap is not None and snap.get('valid'):
+            total_cells = int(snap.get('total_cells', 0) or 0)
+            if total_cells > 0:
+                kv_live = max(0, int(snap.get('kv_live_cells', 0) or 0))
+                res_cells = max(0, int(snap.get('resident_cells', 0) or 0))
+                snap_ratio = (kv_live + res_cells) / total_cells
+                ratio = max(ratio, snap_ratio)
+        return max(0.0, min(1.0, ratio))
+
+    def _record_dlora_decision(
+        self,
+        *,
+        adapter_dir: str,
+        worker_states: dict,
+        adapter_to_workers: dict,
+        now: float,
+    ) -> Optional[dict]:
+        """dLoRA-Style replication baseline (OSDI'24 EngineManager orchestration).
+
+        Faithfully mirrors two mechanisms from dLoRA's EngineManager:
+        1. Dual imbalance trigger (`migration_schedule`): fires when either
+           (a) max worker pool utilization >= 90% while another worker < 90%, or
+           (b) max worker active+waiting request count exceeds cluster mean by
+               >= dlora_req_imbalance_threshold.
+        2. Demand-proportional replica allocation (`find_best_lora_weight_schedule`):
+           among adapters cached on the overloaded source worker (with < max_replicas),
+           selects the adapter with the largest request-share vs replica-share deficit
+           (pure request counts, rank-blind, no RWPT, no KV-headroom or 4s singleton guard),
+           and preloads it onto the least-loaded target worker.
+        """
+        # 1. Maintain sliding-window request-count demand distribution (rank-blind)
+        arr = self._arrivals.get(adapter_dir)
+        if arr is None:
+            arr = deque()
+            self._arrivals[adapter_dir] = arr
+        arr.append(now)
+
+        cutoff = now - self.dlora_demand_window_s
+        total_arrivals = 0
+        for cand_ad in list(self._arrivals.keys()):
+            win = self._arrivals[cand_ad]
+            while win and win[0] < cutoff:
+                win.popleft()
+            if not win:
+                del self._arrivals[cand_ad]
+            else:
+                total_arrivals += len(win)
+
+        if total_arrivals == 0:
+            return None
+
+        healthy_states = {
+            wid: st for wid, st in worker_states.items()
+            if st is not None and getattr(st, 'is_healthy', True)
+        }
+        if len(healthy_states) < 2:
+            return None
+
+        # 2. Evaluate dLoRA dual triggers (KV >= 90% vs < 90%, OR request-count imbalance)
+        pool_ratios = {wid: self._worker_pool_ratio(st) for wid, st in healthy_states.items()}
+        req_counts = {wid: int(getattr(st, 'queue_length', 0) or 0) for wid, st in healthy_states.items()}
+
+        max_pool_wid = max(pool_ratios, key=lambda w: (pool_ratios[w], req_counts[w], -w))
+        min_pool_wid = min(pool_ratios, key=lambda w: (pool_ratios[w], req_counts[w], w))
+
+        src_wid: Optional[int] = None
+        dst_wids: List[int] = []
+        trigger_kind: Optional[str] = None
+
+        if (
+            pool_ratios[max_pool_wid] >= self.dlora_kv_util_threshold
+            and pool_ratios[min_pool_wid] < self.dlora_kv_util_threshold
+        ):
+            src_wid = max_pool_wid
+            dst_wids = sorted(
+                (w for w in healthy_states if w != src_wid and pool_ratios[w] < self.dlora_kv_util_threshold),
+                key=lambda w: (pool_ratios[w], req_counts[w], len(getattr(healthy_states[w], 'cached_adapters', ())), w),
+            )
+            trigger_kind = 'kv'
+        else:
+            avg_reqs = sum(req_counts.values()) / len(req_counts)
+            max_req_wid = max(req_counts, key=lambda w: (req_counts[w], pool_ratios[w], -w))
+            if (req_counts[max_req_wid] - avg_reqs) >= self.dlora_req_imbalance_threshold:
+                src_wid = max_req_wid
+                dst_wids = sorted(
+                    (w for w in healthy_states if w != src_wid and req_counts[w] < avg_reqs),
+                    key=lambda w: (req_counts[w], len(getattr(healthy_states[w], 'cached_adapters', ())), w),
+                )
+                trigger_kind = 'req'
+
+        if src_wid is None or not dst_wids:
+            return None
+
+        if trigger_kind == 'kv':
+            self.dlora_kv_triggers += 1
+        else:
+            self.dlora_req_triggers += 1
+
+        # 3. Rank-blind demand-vs-replica share deficit selection (find_best_lora_weight_schedule)
+        total_replicas = max(1, sum(len(ws) for ws in adapter_to_workers.values()))
+        best_candidate: Optional[dict] = None
+
+        for cand_ad, win in self._arrivals.items():
+            cand_cached = set(adapter_to_workers.get(cand_ad, set()))
+            if src_wid not in cand_cached:
+                continue
+            cand_inflight = {w for (a, w) in self._inflight_preloads if a == cand_ad}
+            if len(cand_cached | cand_inflight) >= self.max_replicas:
+                continue
+
+            count = len(win)
+            expected_share = count / total_arrivals
+            replica_share = len(cand_cached) / total_replicas
+            share_deficit = expected_share - replica_share
+            rank = self._get_rank(cand_ad)
+            adapter_cells = 4 * rank
+            latest_ts = win[-1]
+
+            for target_wid in dst_wids:
+                if target_wid in cand_cached or (cand_ad, target_wid) in self._inflight_preloads:
+                    continue
+                if now < self._cooldown_until.get((cand_ad, target_wid), 0.0):
+                    continue
+
+                target_state = healthy_states[target_wid]
+                self.triggered_candidates += 1
+
+                if not getattr(target_state, 'cache_state_valid', True):
+                    self.skip_reasons['target_unknown_cache'] += 1
+                    continue
+                if target_state.has_adapter(cand_ad):
+                    self.skip_reasons['already_resident'] += 1
+                    continue
+                report_time = float(getattr(target_state, 'worker_report_time', 0.0) or 0.0)
+                if report_time > 0.0:
+                    age = now - report_time
+                    if age < 0.0 or age > self.max_report_age_s:
+                        self.skip_reasons['stale_report'] += 1
+                        continue
+
+                snap = getattr(target_state, 'resource_snapshot', None)
+                max_protected_replica_cells: Optional[int] = None
+                if snap is not None and snap.get('valid'):
+                    total_cells = int(snap['total_cells'])
+                    max_lora_cells = (
+                        int(total_cells * self.max_lora_ratio)
+                        if self.max_lora_ratio is not None
+                        else total_cells
+                    )
+                    if adapter_cells > max_lora_cells:
+                        self.skip_reasons['exceeds_lora_budget'] += 1
+                        continue
+                    max_protected_replica_cells = int(max_lora_cells * self.max_replica_lora_ratio)
+                    used_protected_cells = sum(
+                        cells
+                        for _ad, (exp, cells) in self._protected_replicas[target_wid].items()
+                        if exp > now
+                    )
+                    if used_protected_cells + adapter_cells > max_protected_replica_cells:
+                        self.skip_reasons['replica_budget_full'] += 1
+                        continue
+
+                cand_info = {
+                    'adapter_dir': cand_ad,
+                    'worker_id': target_wid,
+                    'share_deficit': share_deficit,
+                    'count': count,
+                    'latest_ts': latest_ts,
+                    'target_reqs': req_counts[target_wid],
+                    'target_cached': len(getattr(target_state, 'cached_adapters', ())),
+                    'rank': rank,
+                    'adapter_cells': adapter_cells,
+                    'max_protected_replica_cells': max_protected_replica_cells,
+                }
+                cand_key = (
+                    cand_info['share_deficit'],
+                    cand_info['count'],
+                    cand_info['latest_ts'],
+                    -cand_info['target_reqs'],
+                    -cand_info['target_cached'],
+                    -cand_info['worker_id'],
+                )
+                if best_candidate is None or cand_key > best_candidate['_sort_key']:
+                    cand_info['_sort_key'] = cand_key
+                    best_candidate = cand_info
+                break  # Pick the lightest eligible destination for this adapter
+
+        if best_candidate is None:
+            return None
+
+        win_ad = best_candidate['adapter_dir']
+        win_wid = best_candidate['worker_id']
+        win_key = (win_ad, win_wid)
+
+        self._inflight_preloads[win_key] = now
+        self._protected_replicas[win_wid][win_ad] = (
+            now + self.protection_sec,
+            best_candidate['adapter_cells'],
+        )
+        self._cooldown_until[win_key] = now + self.cooldown_s
+
+        self.dispatched_preloads += 1
+        self.dispatched_by_rank[best_candidate['rank']] += 1
+        self.dispatched_by_worker[win_wid] += 1
+
+        return {
+            'worker_id': win_wid,
+            'adapter_dir': win_ad,
+            'protection_sec': self.protection_sec,
+            'redundant_adapters': None,
+            'max_lora_ratio': self.max_lora_ratio,
+            'kv_headroom_cells': 0,
+            'max_protected_replica_cells': best_candidate['max_protected_replica_cells'],
+            'allow_non_redundant_eviction': True,
+            'singleton_min_idle_sec': 0.0,
+            'priority': float(best_candidate['share_deficit']),
+            'health': max(0.0, 1.0 - pool_ratios[win_wid]),
+            'target_score': float(-best_candidate['target_reqs']),
+            'zero_singleton_loss': False,
+            'window_count': best_candidate['count'],
+            'window_score': float(best_candidate['share_deficit']),
+            'has_mem_conflict': trigger_kind == 'kv',
+            'rank': best_candidate['rank'],
+        }
+
     def record_routing_decision(
         self,
         *,
@@ -650,6 +904,14 @@ class ConflictReplicaController:
 
         if self.mode == 'popularity':
             return self._record_popularity_decision(
+                adapter_dir=adapter_dir,
+                worker_states=worker_states,
+                adapter_to_workers=adapter_to_workers,
+                now=now,
+            )
+
+        if self.mode == 'dlora':
+            return self._record_dlora_decision(
                 adapter_dir=adapter_dir,
                 worker_states=worker_states,
                 adapter_to_workers=adapter_to_workers,
