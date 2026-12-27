@@ -142,7 +142,7 @@
 4. **独立实例口径**：不同窗口（`w00/w01/w02`）或不同标签种子（`2027/2028/2029`）构成**不同负载实例**，用于验证跨实例泛化性；与同一轨迹上的重复运行严格区分。
 5. **模型与缓存口径**：LLaMA-2-7B + 100 个逻辑 Adapter（底层复用 3 档原生权重模板，开启 `--cpu-adapter-cache` 仅加速冷启动，回放前执行冷 GPU 缓存复位；关闭前缀缓存）。
 
-### 5.2 正式实验覆盖进度表（截至 2026-12-27，共 62 组正式归档通过实验）
+### 5.2 正式实验覆盖进度表（截至 2026-12-27，共 65 组正式归档通过实验）
 
 | 数据集与核心切片 | 硬件 / 显存池 | 已完成正式实验（`performance_result=true`） | 证据目录（`/home/hzheng/rankflow-results/runs/...`） | 论文定稿建议 |
 | :--- | :---: | :--- | :--- | :--- |
@@ -154,7 +154,7 @@
 | **`release1` (`w00 / seed2027 / production_reference / 10rps`)** | 2×L40, `num_token=22000` | ✅ 早期超载区对照（`TC / RF+Guard` 等） | `formal-10rps-nt22000/` | 如需画 `6 / 8 / 10 RPS` 负载曲线，建议在终版 `c947fbf` 统一 `num_token=15000` 重跑 |
 | **`release1` (`balanced` & `low_rank_hot`, `8rps`)** | 2×L40, `15000` | ⬜ 已排入下一步计划（见第 5.4 节） | — | 论文“Rank 分布敏感性”小节首选补跑项 |
 | **`release1` (`w01` 独立窗口)** | 2×L40, `15000` | ⬜ 尚未运行 | — | 可选独立泛化窗口验证 |
-| **`RTX 3090` 跨架构与多卡泛化全套（Burst 3.75 / Steady 3×3 / 曲线 6–7–7.5–8 RPS / 2×3090 弱扩展）** | `2×/3×RTX 3090`, `15000` | ✅ **25/25 组全部通过**（Burst 四组含 `popularity` 消融 + Steady `6.0 RPS` 3×3 Rank 矩阵 + 四点负载-延迟曲线 `6.0/7.0/7.5/8.0 RPS` 三级拐点分离 + `2×3090 @ 4.0 RPS` 弱扩展性对照） | `formal-3x3090-burst-seed2027-3p75rps-gpu123/`<br>`formal-3x3090-steady-w02-{6,balanced-6,lowrank-6,7,7p5,8}rps-gpu123/`<br>`formal-2x3090-steady-w02-4rps-gpu01/` | **跨硬件架构泛化与三级拐点曲线已完备**，详见 [`HETERO_RANK_BURST.md`](HETERO_RANK_BURST.md) 第 6 节（`3×3090 @ 4.0 RPS` 轻载左端点为可选锦上添花） |
+| **`RTX 3090` 跨架构与多卡泛化全套（Burst 3.75 六方 / Steady 3×3 含 dLoRA / 曲线 6–7–7.5–8 RPS / 2×3090 弱扩展）** | `2×/3×RTX 3090`, `15000` | ✅ **28/28 组全部通过**（Burst 六方含 `S-LoRA (RR)`、`dLoRA-Style`、`Popularity` 消融 + Steady `6.0 RPS` 3×3 Rank 矩阵与 `dLoRA-Style` + 四点负载-延迟曲线 `6.0/7.0/7.5/8.0 RPS` 四级拐点分离 + `2×3090 @ 4.0 RPS` 弱扩展性对照） | `formal-3x3090-burst-seed2027-3p75rps-gpu123/`<br>`formal-3x3090-steady-w02-{6,balanced-6,lowrank-6,7,7p5,8}rps-gpu123/`<br>`formal-2x3090-steady-w02-4rps-gpu01/` | **跨硬件架构泛化、全外部基线与拐点曲线已完备**，详见 [`HETERO_RANK_BURST.md`](HETERO_RANK_BURST.md) 第 6 节 |
 
 ### 5.3 常用复现路径速查
 
