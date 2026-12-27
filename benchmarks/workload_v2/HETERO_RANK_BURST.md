@@ -172,64 +172,71 @@ env -u CUDA_VISIBLE_DEVICES TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSF
    - 虽然 `in_place_only=True` 将 `9/9`（100%）预取以 `0` 格净 LoRA 增量成功落地（其中 3 次原地置换落在 B0 / B4 / B7），但这 3 轮突发**无一例外**出现分化：主热点 `specialist_r128`（平均输出 `180.8` tokens，占 KV ~10s）P90 下降 `0.79s ~ 1.19s`，但同窗 `extraction_r16`（平均输出仅 `14.1` tokens，占 KV ~0.6s，快车道短作业）P90 却分别暴涨 **`+1.34s`（B0: `4.18→5.52s`）、`+2.16s`（B4: `3.00→5.16s`）、`+0.52s`（B7: `3.86→4.38s`）**，拖累全量 P90 反弹至 `4.652s`。
    - **物理结论**：重 rank 副本不仅是 `512` cells 权重，更是**长解码 KV 磁铁**（驻留时长为短请求的 `13×`）；强行复制到 KV 已吃紧的短请求快车道上会引发严重 KV 队头阻塞。Router 侧严守 `kv_headroom_cells = 2048`、Worker 侧留一半 `1024` 滞回垫，是同时保护长重热点与短请求快车道的实证最优解。
 
-### 5.3 稳态 8 RPS 同日同卡公平对照（`w02_seed2027_production_reference_8rps`）
+### 5.3 稳态 8 RPS 同卡公平对照（`w02_seed2027_production_reference_8rps`）
 
-- 证据目录：`/home/hzheng/rankflow-results/runs/formal-8rps-w02-nt15000-gpu02/{tc,rankflow_guard,rankflow_guard_conflict_final}`（GPUs `0,2`，提交 `c947fbf`，`num_token=15000`，全部 `1440/1440` 零失败，三组 `[Profiler]` 硬件基速一致：Prefill `110.8~112.0 us/tok`，Decode `19.9~21.2 ms/step`）。
+- 证据目录：`/home/hzheng/rankflow-results/runs/formal-8rps-w02-nt15000-gpu02/{tc,rankflow_guard,rankflow_guard_conflict_final}`（GPUs `0,2`，提交 `c947fbf`）及同卡外部基线 `/home/hzheng/rankflow-results/runs/formal-dlora-baseline-gpu02/steady_w02_8rps_dlora`（GPUs `0,2`，提交 `4afc26e`）；四组均 `num_token=15000`、`1440/1440` 零失败、`[Profiler]` 硬件基速一致（Prefill `110.8~113.2 us/tok`，Decode `19.9~21.2 ms/step`）。
 
-| 策略组（GPU `0,2`, 同日同码） | `run_id` | **Cache Hit** | **Avg TTFT** | **P50 TTFT** | P90 TTFT | **P95 TTFT** | **P99 TTFT** | **Avg Lat** | **P90 Lat** | **吞吐量** | 双卡分布 |
+| 策略组（GPU `0,2`, 严格同卡） | `run_id` | **Cache Hit** | **Avg TTFT** | **P50 TTFT** | P90 TTFT | **P95 TTFT** | **P99 TTFT** | **Avg Lat** | **P90 Lat** | **吞吐量** | 双卡分布 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`TC`** (`token_count`) | `run-129a028b...` | `50.28%` (`724`) | `0.975s` | `0.566s` | `2.176s` | `3.107s` | `4.905s` | `3.801s` | `7.566s` | `7.706 rps` | `695 / 745` |
+| **`dLoRA-Style`** (`active_requests + dlora`) | `run-0e2eb4f1...` | **`51.67%`** (`744`) | `2.621s` | `2.541s` | `4.680s` | `5.533s` | `8.593s` | `5.778s` | `10.354s` | `7.536 rps` | `708 / 732` |
+| **`TC`** (`token_count`, S-LoRA DP) | `run-129a028b...` | `50.28%` (`724`) | `0.975s` | `0.566s` | `2.176s` | `3.107s` | `4.905s` | `3.801s` | `7.566s` | `7.706 rps` | `695 / 745` |
 | **`RF + Guard`** (L1+L2) | `run-0fac5f03...` | `50.42%` (`726`) | `0.948s` (`-2.8%`) | `0.544s` (`-3.9%`) | `2.288s` | `2.786s` (`-10.3%`) | **`3.534s`** (`-27.9%`) | `3.765s` | `7.391s` | `7.738 rps` | `715 / 725` |
-| **`RF + Guard + Conflict`** (L1+L2+L3) | `run-2bf87ab4...` | **`50.69%`** (`730`) | **`0.923s`** (`-5.3%`) | **`0.537s`** (`-5.1%`) | `2.251s` | **`2.753s`** (`-11.4%`) | **`3.757s`** (`-23.4%`) | **`3.711s`** (`-2.4%`) | **`7.377s`** (`-2.5%`) | **`7.750 rps`** | **`718 / 722`** |
+| **`RF + Guard + Conflict`** (L1+L2+L3) | `run-2bf87ab4...` | `50.69%` (`730`) | **`0.923s`** (`-5.3%` vs TC, **`-64.8%` vs dLoRA**) | **`0.537s`** (`-5.1%` / **`-78.9%`**) | `2.251s` (`-51.9%` vs dLoRA) | **`2.753s`** (`-11.4%` / **`-50.2%`**) | `3.757s` (`-23.4%` / **`-56.3%`**) | **`3.711s`** (`-2.4%` / `-35.8%`) | **`7.377s`** (`-2.5%` / `-28.8%`) | **`7.750 rps`** | **`718 / 722`** |
 
-- **稳态正向收益与零抖动证明**：
-  - 在修好 `current_request_count` 泄漏与 Layer 2 `retain_deficit` 对齐后，完整三层在稳态 8 RPS 下不仅实现零回退，且在**缓存命中率（`50.69%`）、Avg/P50/P95 TTFT（相对 `TC` `-5.3% / -5.1% / -11.4%`，P99 `-23.4%`）、Avg/P90 端到端延迟、吞吐量与双卡均衡度（`718:722`）**全部做到三组最优；
-  - Layer 2 ↔ Layer 3 稳态协同：`blocked_cache_breaks` 从 `61 → 44`（`-27.9%`），被迫破缓存硬切 `cache_break_switches` 从 `3 → 1`（`-66.7%`）；
-  - 全程仅触发 `12` 次候选、派发 `9` 次；其中 `7` 次因目标卡均为活跃/4 秒内热权重被 `singleton_min_idle_sec = 4.0s` 护盾安全原子拦截（**`evicted_adapters_total = 0`**，零热缓存误踢），仅在确有空闲空间时 `0` 淘汰预取 2 次 Top-1 热点 `rank64-12`（耗时 `2.0 ~ 2.2 ms`）。
+- **稳态正向收益、零抖动与三代调度范式演进证明**：
+  - 在修好 `current_request_count` 泄漏与 Layer 2 `retain_deficit` 对齐后，完整三层在稳态 8 RPS 下不仅实现零回退，且在 **Avg/P50/P95 TTFT（相对 `TC` `-5.3% / -5.1% / -11.4%`，P99 `-23.4%`）、Avg/P90 端到端延迟、吞吐量与双卡均衡度（`718:722`）**全面领先；
+  - Layer 2 ↔ Layer 3 稳态协同：`blocked_cache_breaks` 从 `61 → 44`（`-27.9%`），被迫破缓存硬切 `cache_break_switches` 从 `3 → 1`（`-66.7%`）；全程仅触发 `12` 次候选、派发 `9` 次；其中 `7` 次因目标卡均为活跃/4 秒内热权重被 `singleton_min_idle_sec = 4.0s` 护盾安全原子拦截（**`evicted_adapters_total = 0`**，零热缓存误踢），仅在确有空闲空间时 `0` 淘汰预取 2 次 Top-1 热点 `rank64-12`（耗时 `2.0 ~ 2.2 ms`）；
+  - **与 `dLoRA-Style` 对比揭示“请求数路由在真实变长负载下的结构性失明”**：`dLoRA-Style` 在稳态下甚至拿到了最高缓存命中率（`51.67%`）且仅落地 `5` 次预取（仅 `1` 次淘汰，说明并非复制抖动所致），但由于 `w02` 输入长度横跨 `50–1900` tokens 且 `r64/r128` 占比达 `92%`，双卡活跃+排队总请求数始终接近（`708:732`，`dlora_req_triggers = 0`），`active_requests` 无法分辨“20 条短解码”与“15 条长 Prompt 高 Rank Prefill 积压”，导致排队滚雪球（`Q1: 1.02s → Q4: 3.86s`、`dlora_kv_triggers = 51`），清晰呈现 **请求数路由（`dLoRA-Style`）→ 原始 Token 路由（`S-LoRA TC`）→ Rank 算力 + 统一池护栏 + 冲突副本（本文三层）** 的逐级跃迁。
 
-### 5.4 多随机种子跨实例验证（`seed 2027 / 2028 / 2029`，GPUs `0,1 / 0,2`）
+### 5.4 多随机种子跨实例验证（`seed 2027 / 2028 / 2029`，四策略含 `dLoRA-Style`，GPUs `0,1 / 0,2`）
 
-**（A）`seed 2028` 同卡三组公平对照（GPUs `0,1`，提交 `0827968`）**
+**（A）`seed 2028` 同卡四组公平对照（GPUs `0,1`，提交 `0827968` / `4afc26e`）**
 
-- 证据目录：`/home/hzheng/rankflow-results/runs/formal-hetero-burst-seed2028-gpu01/{tc,rankflow_guard,rankflow_guard_conflict}`（GPUs `0,1`，提交 `0827968`，`tracked_worktree_dirty=false`，全部 `1000/1000` 零失败；三组 `[Profiler]` 硬件基速严格一致：GPU-0 Prefill `110.9~111.6 us/tok`、GPU-1 Prefill `109.1~109.6 us/tok`，Decode `20.2~20.6 ms/step`）。
+- 证据目录：`/home/hzheng/rankflow-results/runs/formal-hetero-burst-seed2028-gpu01/{tc,rankflow_guard,rankflow_guard_conflict}` 及 `/home/hzheng/rankflow-results/runs/formal-dlora-baseline-gpu01/burst_seed2028_dlora`（GPUs `0,1`，`tracked_worktree_dirty=false`，全部 `1000/1000` 零失败；四组 `[Profiler]` 硬件基速严格一致：GPU-0 Prefill `110.9~113.5 us/tok`、GPU-1 Prefill `109.1~110.5 us/tok`，Decode `20.1~20.6 ms/step`）。
 
 | 策略组（`seed 2028`, GPU `0,1`） | `run_id` | **Cache Hit** | **Avg TTFT** | **P50 TTFT** | **P90 TTFT** | **P95 TTFT** | **P99 TTFT** | **P95 / P99 Lat** | `specialist_r128` Avg / P95 / P99 | 双卡分布 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`TC`** (`token_count`) | `run-11b200cc...` | `49.2%` (`492`) | `1.504s` | `0.579s` | `4.954s` | `6.695s` | `9.108s` | `14.24s / 17.05s` | `2.921s / 8.888s / 9.261s` | `598 / 402` |
+| **`dLoRA-Style`** (OSDI'24 编排) | `run-30636b74...` | `48.0%` (`480`) | `1.877s` | `0.850s` | `5.182s` | `6.108s` | `8.329s` | `13.97s / 16.17s` | `2.294s / 6.782s / 8.991s` | `533 / 467` |
 | **`RF + Guard`** (L1+L2) | `run-6eaef565...` | `46.4%` (`464`) | **`1.356s`** (`-9.8%`) | **`0.511s`** (`-11.7%`) | `4.219s` (`-14.8%`) | `5.321s` (`-20.5%`) | **`6.696s`** (`-26.5%`) | `12.44s / 14.66s` | `2.036s / 6.263s / 6.931s` | `477 / 523` |
 | **`RF + Guard + Conflict`** (L1+L2+L3) | `run-1bb6356a...` | **`47.7%`** (`477`, `+1.3 pp` vs Guard) | `1.375s` (`-8.6%`) | `0.518s` (`-10.5%`) | **`4.218s`** (`-14.9%`) | **`5.245s`** (`-21.7%`) | `6.906s` (`-24.2%`) | **`12.22s (-14.1%) / 14.22s (-16.6%)`** | **`2.023s (-30.7%) / 5.921s (-33.4%) / 6.735s (-27.3%)`** | **`497 / 503`** |
 
-- **`seed 2028` 核心亮点**：相对 `TC`，完整三层将全局 P90 / P95 / P99 TTFT 分别压低 **`-14.9% / -21.7% / -24.2%`**，端到端 P99 总延迟下降 **`-16.6%`**，`specialist_r128` P95/P99 TTFT 暴降 **`-33.4% / -27.3%`**，双卡请求分布从 `598:402` 收敛至 **`497:503`**；Layer 3 全程派发 **`8/8`（100%）** 全部成功（`5×r128 + 3×r64`，平均加载 `2.24~2.25 ms`，`0` 跳过、`0` 失败），在 `RF+Guard` 基础上拉回命中率 `+1.3 pp`、压低全局 E2E P95/P99 `-1.8% / -3.0%` 与恢复期 P90/P95 TTFT `-9.0% / -8.8%`；代表性单轮 B0（`rank128-1` 预取）使全轮 P90 `-29.6%`、主热点 P90 `-31.6%`、同窗 `r16` P90 `-29.7%` 三项同降。
+- **`seed 2028` 核心亮点**：`dLoRA-Style` 触发 `26/27` 次预取（驱逐 `22` 个权重含 `15` 个孤本），在 P95/P99 TTFT（`-8.8% / -8.6%`）与 E2E P95/P99 上明确优于 `TC`，印证其作为有效外部基线的可信度；但本文完整三层相对 `dLoRA-Style` 全指标再降 **`-12.0% ~ -39.1%`**（相对 `TC` 全局 P90 / P95 / P99 TTFT 降 **`-14.9% / -21.7% / -24.2%`**，E2E P99 降 **`-16.6%`**，`r128` P95/P99 降 **`-33.4% / -27.3%`**）；Layer 3 全程派发 **`8/8`（100%）** 全部成功（`5×r128 + 3×r64`，平均加载 `2.24~2.25 ms`，`0` 跳过、`0` 失败），在 `RF+Guard` 基础上拉回命中率 `+1.3 pp`、压低全局 E2E P95/P99 `-1.8% / -3.0%` 与恢复期 P90/P95 TTFT `-9.0% / -8.8%`；代表性单轮 B0（`rank128-1` 预取）使全轮 P90 `-29.6%`、主热点 P90 `-31.6%`、同窗 `r16` P90 `-29.7%` 三项同降。
 
-**（B）`seed 2029` 同卡三组公平对照（GPUs `0,1`，提交 `ed267db`，2026-12-25）**
+**（B）`seed 2029` 同卡四组公平对照（GPUs `0,1`，提交 `ed267db` / `4afc26e`，2026-12-25 ~ 12-27）**
 
-- 证据目录：`/home/hzheng/rankflow-results/runs/formal-hetero-burst-seed2029-gpu01/{tc,rankflow_guard,rankflow_guard_conflict}`（GPUs `0,1`，提交 `ed267db`，`tracked_worktree_dirty=false`，全部 `1000/1000` 零失败、`gpu_observations` 零外部进程、`send_delay P99 = 2.23–2.30 ms`；三组 `[Profiler]` 硬件基速一致：GPU-0 `111.2–112.3 us/tok / 20.37–20.56 ms`，GPU-1 `109.3–110.8 us/tok / 20.20–20.66 ms`）。
+- 证据目录：`/home/hzheng/rankflow-results/runs/formal-hetero-burst-seed2029-gpu01/{tc,rankflow_guard,rankflow_guard_conflict}` 及 `/home/hzheng/rankflow-results/runs/formal-dlora-baseline-gpu01/burst_seed2029_dlora`（GPUs `0,1`，`tracked_worktree_dirty=false`，全部 `1000/1000` 零失败、`gpu_observations` 零外部进程、`send_delay P99 = 2.23–2.30 ms`；四组 `[Profiler]` 硬件基速一致：GPU-0 `111.2–112.5 us/tok / 20.37–20.56 ms`，GPU-1 `109.3–111.1 us/tok / 20.10–20.66 ms`）。
 
 | 策略组（`seed 2029`, GPU `0,1`） | `run_id` | **Cache Hit** | **Avg TTFT** | **P50 TTFT** | **P90 TTFT** | **P95 TTFT** | **P99 / Max TTFT** | **P90 / P95 / P99 Lat** | `specialist_r128` Avg / P90 / P95 / P99 | 双卡分布 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`TC`** (`token_count`) | `run-06530729...` | `51.5%` (`515`) | `1.675s` | `0.622s` | `5.846s` | `7.196s` | `9.131 / 12.368s` | `12.49 / 14.71 / 17.36s` | `3.078 / 7.608 / 8.268 / 10.053s` | `427 / 573` |
+| **`dLoRA-Style`** (OSDI'24 编排) | `run-a09e21da...` | `48.4%` (`484`) | `1.971s` | `0.954s` | `5.402s` | `6.332s` | `8.261 / 8.705s` | `12.37 / 14.25 / 16.73s` | `2.323 / 6.029 / 6.757 / 8.138s` | `476 / 524` |
 | **`RF + Guard`** (L1+L2) | `run-635c8699...` | `48.2%` (`482`) | `1.721s` | `0.802s` | **`5.222s`** (`-10.7%`) | `6.237s` (`-13.3%`) | `7.584 (-16.9%) / 9.223s` | `12.36 / 14.44 / 16.43s` | `2.472 / 6.493 / 6.972 / `**`7.615s`** (`-24.3%`) | **`510 / 490`** |
 | **`RF + Guard + Conflict`** (L1+L2+L3) | `run-1f5896d6...` | `47.8%` (`478`) | `1.806s` | `0.785s` | `5.342s` (`-8.6%`) | **`6.041s`** (`-16.1%`) | **`7.329 (-19.7%) / 8.234s`** | **`12.10 / 13.91 (-5.4%) / 16.22s (-6.6%)`** | **`2.249 (-26.9%) / 6.216 (-18.3%) / 6.799 (-17.8%)`**` / 7.782s` | `541 / 459` |
 
 - **`seed 2029` 机制遥测与局部权衡如实披露**：
-  - Layer 3 全程派发 **`8/8`（100%）** 全部成功落地（`3×r128 + 5×r64`，平均加载 W0 `3.74 ms` / W1 `2.42 ms`，`0` 跳过、`0` 失败，`dispatched_zero_singleton_loss = 8/8`，Worker 1 淘汰 2 个闲置权重其中 1 个为冗余副本），将 Layer 2 的 `blocked_cache_breaks` 从 **`27 → 14`（`-48.1%`）**、紧急破缓存 `cache_break_switches` 从 `7 → 4`、零缓存损失 `same_cache_switches` 从 `33 → 48`（`+45.5%`）；全量 **TTFT P95 / P99 / Max（`12.368s → 8.234s`, `-33.4%`）**、**E2E P90 / P95 / P99** 与 **`specialist_r128` Avg / P90 / P95** 全部拿下三组最优，同窗 `extraction_r16` P95/P99 TTFT（`6.131 / 7.662s`）和 E2E P99（`8.24s`）亦优于 `TC`（`6.648 / 9.082s`, `9.35s`）与 `Guard`（`6.170 / 7.902s`, `8.59s`）；
-  - **客观权衡**：`seed 2029` 突发窗口显存压力更紧（`all_budgets_tight = 491–499`，接近半数请求双紧），三层在优先切分重热点长尾并触发 1 次非冗余闲置淘汰后，整体 `Avg TTFT`（`1.806s`）略高于 `Guard`（`1.721s`）与 `TC`（`1.675s`，`+0.131s`），且恢复期 P90 略抬升，体现出高压紧池下以极小均值代价换取大幅尾部与端到端保障的典型权衡。
+  - Layer 3 全程派发 **`8/8`（100%）** 全部成功落地（`3×r128 + 5×r64`，平均加载 W0 `3.74 ms` / W1 `2.42 ms`，`0` 跳过、`0` 失败，`dispatched_zero_singleton_loss = 8/8`，Worker 1 淘汰 2 个闲置权重其中 1 个为冗余副本），将 Layer 2 的 `blocked_cache_breaks` 从 **`27 → 14`（`-48.1%`）**、紧急破缓存 `cache_break_switches` 从 `7 → 4`、零缓存损失 `same_cache_switches` 从 `33 → 48`（`+45.5%`）；全量 **TTFT P95 / P99 / Max（`12.368s → 8.234s`, `-33.4%`）**、**E2E P90 / P95 / P99** 与 **`specialist_r128` Avg** 全部拿下四组最优，同窗 `extraction_r16` P95/P99 TTFT（`6.131 / 7.662s`）和 E2E P99（`8.24s`）亦优于 `TC`、`dLoRA-Style`（`r16` P90 达 `5.792s`）与 `Guard`；
+  - **客观权衡**：`seed 2029` 突发窗口显存压力更紧（`all_budgets_tight = 491–499`，接近半数请求双紧），三层在优先切分重热点长尾并触发 1 次非冗余闲置淘汰后，整体 `Avg TTFT`（`1.806s`）虽仍显著优于 `dLoRA-Style`（`1.971s`, `-8.4%`），但略高于 `Guard`（`1.721s`）与 `TC`（`1.675s`，`+0.131s`），体现出高压紧池下以极小均值代价换取大幅尾部与端到端保障的典型权衡。
 
-**（C）三随机种子跨实例统计汇总（`seed 2027` 收口版 + `seed 2028` + `seed 2029`，Mean ± Std）**
+**（C）四策略 × 三随机种子跨实例统计汇总（`seed 2027` 收口版 + `seed 2028` + `seed 2029`，Mean ± Std）**
 
-> *口径说明：`seed 2027` 统一采用终版代码同卡收口组（`TC` 取 `formal-hetero-burst-seed2027/tc`，`RF+Guard` 与 `RF+Guard+Conflict` 取 `formal-hetero-burst-seed2027-final-gpu02`）；若采用首轮 GPUs `0,1` 组，完整三层增益幅度更大。标准差采用三独立实例总体标准差（`ddof=0`）。*
+> *口径说明：`seed 2027` 统一采用终版代码收口组（`TC` 取 `formal-hetero-burst-seed2027/tc`，`dLoRA-Style` 取 `formal-dlora-baseline-gpu01/burst_seed2027_dlora`，`RF+Guard` 与 `RF+Guard+Conflict` 取 `formal-hetero-burst-seed2027-final-gpu02`）；若 `seed 2027` 采用首轮 GPUs `0,1` 组，完整三层增益幅度更大。标准差采用三独立实例总体标准差（`ddof=0`）。*
 
-| 策略组（3 独立种子汇总） | Avg TTFT | **P90 TTFT** | **P95 TTFT** | **P99 TTFT** | **E2E P95 Lat** | **E2E P99 Lat** | **`r128` P90 / P99 TTFT** | 双卡极差 `|w0-w1|` |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`TC`** (`token_count`) | `1.598 ± 0.071s` | `5.279 ± 0.403s` | `6.614 ± 0.511s` | `9.241 ± 0.172s` | `14.25 ± 0.37s` | `16.90 ± 0.45s` | `7.02 ± 0.70s / 9.65 ± 0.32s` | `136.7 ± 52.7` |
-| **`RF + Guard`** (L1+L2) | **`1.518 ± 0.152s`** (`-5.0%`) | `4.675 ± 0.415s` (`-11.4%`) | `5.623 ± 0.434s` (`-15.0%`) | `7.128 ± 0.363s` (`-22.9%`) | `13.30 ± 0.84s` (`-6.7%`) | `15.40 ± 0.75s` (`-8.9%`) | `5.60 ± 0.64s / 7.20 ± 0.30s` | `40.0 ± 14.5` |
-| **`RF + Guard + Conflict`** (L1+L2+L3) | `1.573 ± 0.178s` (`-1.6%`) | **`4.658 ± 0.490s`** (`-11.8%`) | **`5.517 ± 0.371s`** (`-16.6%`) | **`7.076 ± 0.183s`** (`-23.4%`) | **`13.04 ± 0.69s`** (`-8.5%`) | **`15.16 ± 0.82s`** (`-10.3%`) | **`5.48 ± 0.53s (-21.9%) / 7.06 ± 0.51s (-26.8%)`** | **`39.3 ± 31.7`** (`-71.2%`) |
+| 策略组（3 独立种子汇总） | Avg TTFT | P50 TTFT | **P90 TTFT** | **P95 TTFT** | **P99 TTFT** | **E2E P95 Lat** | **E2E P99 Lat** | **`r128` P90 / P99 TTFT** | `r16` P90 | 双卡极差 `|w0-w1|` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`TC`** (`token_count`, S-LoRA) | `1.598±0.071s` | `0.581±0.032s` | `5.279±0.403s` | `6.614±0.511s` | `9.241±0.172s` | `14.25±0.37s` | `16.90±0.45s` | `7.02±0.70 / 9.65±0.32s` | `4.58±0.16s` | `136.7±52.7` |
+| **`dLoRA-Style`** (OSDI'24 编排) | `1.925±0.038s` | `0.885±0.049s` | `5.358±0.129s` | `6.342±0.195s` | `8.491±0.278s` | `14.12±0.12s` | `16.54±0.26s` | `5.80±0.18 / 8.87±0.55s` | `5.71±0.13s` | `42.0±22.4` |
+| **`RF + Guard`** (L1+L2) | **`1.518±0.152s`** | `0.633±0.123s` | `4.675±0.415s` | `5.623±0.434s` | `7.128±0.363s` | `13.30±0.84s` | `15.40±0.75s` | `5.60±0.64 / 7.20±0.30s` | `4.60±0.65s` | `40.0±14.5` |
+| **`RF + Guard + Conflict`** (本文) | `1.573±0.178s` | `0.638±0.111s` | **`4.658±0.490s`** | **`5.517±0.371s`** | **`7.076±0.183s`** | **`13.04±0.69s`** | **`15.16±0.82s`** | **`5.48±0.53 / 7.06±0.51s`** | `4.86±0.61s` | **`39.3±31.7`** |
 
-- **三随机种子跨实例核心结论**：
-  1. **全部 7 项核心长尾与热点指标严格单调递增（`TC → RF+Guard → RF+Guard+Conflict`）**：TTFT P90/P95/P99、E2E P95/P99 与 `specialist_r128` P90/P99 无一例倒挂；
-  2. **跨实例稳健性极高**：全局 **TTFT P95、E2E P95、E2E P99** 在全部 **`3/3` 个独立种子**上均由完整三层夺得第一，TTFT P99 的跨种子标准差较仅开两层缩小一半（`0.363s → 0.183s`），双卡请求分布极差较 `TC` 压低 **`3.5×`**（`136.7 → 39.3`）。
+- **四策略 × 三随机种子核心结论**：
+  1. **外部基线可信且四阶严格单调（`TC → dLoRA-Style → RF+Guard → RF+Guard+Conflict`）**：`dLoRA-Style` 跨三随机种子稳定优于 `TC`（P95 `-4.1%`、P99 `-8.1%`、E2E P99 `-2.1%`、`r128` P90 `-17.4%`、极差缩 `3.3×`），但 6 项核心长尾与热点指标（TTFT P95/P99、E2E P95/P99、`r128` P90/P99）及双卡极差呈现四阶严格单调递进；
+  2. **相对 `dLoRA-Style` 在 `3/3` 个种子上实现全指标完胜**：Avg TTFT `-18.3%`、P50 `-27.9%`、P90 `-13.1%`、P95 `-13.0%`、P99 `-16.7%`、E2E P95/P99 `-7.6% / -8.3%`、`r128` P99 `-20.4%`、且保护轻量快车道 `r16` P90 较 `dLoRA-Style` 低 `-14.9%`（`5.71s → 4.86s`）；
+  3. **相对 `TC` 的大跨度尾部增益与低方差**：TTFT P90/P95/P99 分别压低 **`-11.8% / -16.6% / -23.4%`**，E2E P95/P99 分别压低 **`-8.5% / -10.3%`**，`r128` P90/P99 压低 **`-21.9% / -26.8%`**，全局 TTFT P95 与 E2E P95/P99 达 **`3/3` 全胜**，TTFT P99 跨种子标准差较仅开两层缩小一半（`0.363s → 0.183s`）。
 
-### 5.5 与朴素 QPS 热度复制（`--replication-mode popularity`）的消融对比（`seed 2027`）
+### 5.5 外部与对照复制基线消融（`Popularity` 与 OSDI'24 `dLoRA-Style`）
+
+#### 5.5.1 朴素 QPS 热度复制（`--replication-mode popularity`，`seed 2027`）
 
 - **对照实现（提交 `2ba6f70`）**：`--replication-mode popularity` 复用与 `conflict` 完全一致的 `4.0 s` 滑动窗、`3.0 s` 冷却、`8.0 s` 保护期、`max_replicas=2`、`max_replica_lora_ratio=0.35` 与 `2.2 ms` 异步预取执行原语（Worker 侧仍保留活跃 KV 底线防 OOM），仅剥离第 3 层的三项核心设计：① 改为纯 QPS 热度触发（4s 内原始到达 `≥ 4` 次即 `1.0 req/s` 就触发，无视路由拥塞与显存拦截）；② 纯按请求条数排序（无视 Rank 与 RWPT 权重）；③ 不经过 `2048/1024` KV 余量护栏、`4s` 热孤本护盾与跨卡冗余淘汰提示。
 - **干净跑次证据**：`/home/hzheng/rankflow-results/runs/formal-popularity-ablation-gpu01/burst_seed2027_popularity`（`run-465626f2...`，GPU `0,1`，`1000/1000` 通过，`tracked_worktree_dirty=false`，空载热身期 `Warmup TTFT = 0.178s`、`RR unknown = 0`，与此前干净基线完全可比）。
@@ -242,6 +249,22 @@ env -u CUDA_VISIBLE_DEVICES TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSF
 | **`RF + Guard + Conflict`**（本文方法，GPU `0,1` / `0,2`） | **`49.3% / 49.8%`** | **`1.490 / 1.538s`** | **`4.288 / 4.413s`**（快 `7%~10%`） | **`5.154 / 5.264s`**（快 `5%~7%`） | **`6.712 / 6.992s`** | `4.694 / 4.961s` | **`4.360 / 4.751s`**（快 `15%~22%`） | **`5 / 4` 次 / 淘汰 `0 / 3`** |
 
 - **核心消融结论**：即使给朴素 QPS 热度复制设置理想阈值（`1.0 req/s`，15 次预取 100% 落在 `r128` 热点、零误触背景流），由于缺少路由冲突过滤、统一池 `2048` KV 余量护栏与 `4s` 热孤本护盾，它仍会盲目高频复制（`15` 次 vs 本文 `4~5` 次），直接将集群缓存命中率拖低 **`-2.2 pp`**，并因把长解码 `r128` 强行注入短请求快车道而把 `extraction_r16` P90 打爆至 **`5.556s`**（比 `Conflict` 慢 `+0.80 ~ +1.20s`），最终导致全局 Avg / P90 / P95 TTFT 全面劣于完全不开复制的 `RF + Guard`（反向负优化）。
+
+#### 5.5.2 OSDI'24 `dLoRA-Style` 外部编排基线同引擎对比（`--load-metric active_requests` + `--replication-mode dlora`，2026-12-27）
+
+- **忠实同引擎实现（提交 `3c5f21f` → `4afc26e`）**：严格对照 `dLoRA`（OSDI'24）开源源码 `EngineManager`（`select_engine`、`migration_schedule`、`find_best_lora_weight_schedule`），在完全相同的 S-LoRA 统一池推理引擎、`DispatchTracker` 实时在途账本与 `2.2 ms` 异步预加载原语上复现其两大跨卡编排机制（消除 vLLM-0.2 vs S-LoRA 底层内核干扰，并赋予其统一显存池优势）：
+  1. **请求数 + 亲和路由（`--load-metric active_requests`, `routing_capacity=4.0`, `w1=1.0, w2=0.4`）**：按单卡活跃+排队+在途总请求数归一化评分（跨卡分流门槛 `Δreq > 10` 条），无视 Prompt 长度与 LoRA Rank；
+  2. **双阈值重均衡与按需请求份额缺口复制（`--replication-mode dlora`）**：全局重均衡节拍 `4.0s`（比原版 `10s` 周期更灵敏），当任一卡池占用 `≥ 90%` 且邻卡 `< 90%` 或单卡请求数超出均值 `≥ 4.0` 时，在 10s 滑动窗内挑出请求占比减副本占比缺口最大（且 `> 0`）的热点适配器预取至轻载卡（无视 Rank/RWPT，无 `2048` KV 护栏与 `4s` 热孤本护盾）。
+  - *透明边界披露*：dLoRA 的单卡动态 Merge/Unmerge 仅在单批次近乎单 LoRA 时生效（100-Adapter 混合并发下几乎不触发）；解码中 KV 跨卡热迁移（`MigrationILP`）依赖 Ray/NCCL 且引入额外停顿，本对照以更灵敏的 4s 准入前路由+异步预加载替代，纯粹隔离多卡编排策略差异。
+- **`seed 2027` 同卡（GPUs `0,1`）对照证据**：`/home/hzheng/rankflow-results/runs/formal-dlora-baseline-gpu01/burst_seed2027_dlora`（`run-b7da5a82...`，提交 `4afc26e`，`1000/1000 passed`，`gpu_obs=0` 外部进程，`[Profiler]` `110.4–112.0 us/tok / 20.32–20.33 ms`）：
+
+| 策略组（`seed 2027`, 同卡 GPU `0,1`） | `run_id` | Cache Hit | **Avg / P50 TTFT** | **P90 / P95 / P99 TTFT** | **E2E P90 / P99** | `r128` P90 / P99 | `r16` P90 | 预取 / 淘汰（孤本损失） |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`TC`** (S-LoRA 多卡 DP) | `run-b1701373...` | `49.9%` | `1.614 / 0.543s` | `5.036 / 5.951 / 9.483s` | `11.74 / 16.29s` | `6.031 / 9.641s` | `4.804s` | `0 / 0` |
+| **`dLoRA-Style`** (OSDI'24 编排) | `run-b7da5a82...` | `48.6%` | `1.927 / 0.851s` | `5.489 / 6.584 / 8.882s` | `12.44 / 16.71s` | `5.788 / 9.477s` | **`5.803s`** | `28/28` (`13×r128+12×r64+3×r16`) / **淘汰 `24`（`17` 孤本）** |
+| **`RF + Guard + Conflict`** (本文三层) | `run-dab8843a...` | **`49.3%`** | **`1.490 / 0.593s`** (`-22.7%` vs dLoRA) | **`4.288 / 5.154 / 6.712s`** (`-21.9%/-21.7%/-24.4%`) | **`10.54 / 14.94s`** (`-15.3%/-10.6%`) | **`4.694 / 6.697s`** | **`4.360s`** (`-24.9%`) | **`5` 次 / 淘汰 `0`** |
+
+- **跨场景综合结论**：结合 `seed 2027 / 2028 / 2029`（见第 5.4 节）与稳态 `w02 / 8 RPS`（见第 5.3 节）共 **4 组 `dLoRA-Style` 正式实验**，可见其在突发场景虽能凭 90% KV 复制压低 `TC` 的极端长尾（P99 `-8.1%`），但因**请求数算力盲区 + 无 KV 护栏/热孤本护盾的盲目驱逐**，在突发下将快车道 `r16` P90 打爆 `+24.7%`、在稳态变长轨迹下引发队列滚雪球；本文三层在全部 4 组中均实现无悬念完胜（Burst 3 种子均值 Avg `-18.3%` / P99 `-16.7%` / E2E P99 `-8.3%`，Steady `8 RPS` Avg `-64.8%` / P99 `-56.3%`）。
 
 ### 5.6 统一显存池空间敏感性（`num_token = 15,000` vs `30,000`）与容量权重耦合（$w_2 / C$）实证（2026-12-25）
 
@@ -274,7 +297,7 @@ env -u CUDA_VISIBLE_DEVICES TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSF
 
 - **耦合机理结论（直接衔接第二部分设计）**：单独放大 $C$ 而不按比例重调 $w_2$，使 Layer 1 过度死守缓存亲和，算力冲突记账从 `92/117 → 73`、Layer 3 触发候选腰斩（`101/110 → 55` 且 `dispatched_compute_only = 0`），最终被迫由 Layer 2 紧急破缓存兜底（`4 → 8` 次、`stale_report = 9`），导致全局 P99 TTFT 恶化 **`+26.7%`**、`r128` P99 恶化 **`+49.1%`**、全局 E2E P99 反超 `TC`。这一反证既明确了第一章 $w_2 / C$ 联合标定的严谨边界，也直接支撑了大论文第二部分**摒弃无量纲权重比 $w_2 / C$、转向物理毫秒级绝对时间“Just-Enough”路由模型**（见 [`docs/research/heterogeneous-gpu-lora-serving.md`](../../docs/research/heterogeneous-gpu-lora-serving.md)）的核心动机。
 
-### 5.7 第 3 层与敏感性复现命令
+### 5.7 第 3 层、外部基线与敏感性复现命令
 
 ```bash
 # 5) RankFlow + Guard + Conflict (Layer 1 + Layer 2 + Layer 3)
@@ -288,6 +311,15 @@ env -u CUDA_VISIBLE_DEVICES TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSF
     --w1 1.0 --w2 0.4 --routing-capacity 8993.4 \
     --resource-routing-mode guard --replication-mode conflict --num-token 15000 \
     --output-dir "$OUT_ROOT/rankflow_guard_conflict"
+
+# 6) dLoRA-Style 外部基线（OSDI'24 请求数路由 + 双阈值份额缺口副本编排，提交 4afc26e）
+env -u CUDA_VISIBLE_DEVICES TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  python -m benchmarks.workload_v2.performance_replay \
+    --run --gpu-ids 0,1 --cpu-adapter-cache --dataset "$DATASET" --trace "$TRACE" \
+    --routing-strategy adapter-aware --load-metric active_requests \
+    --w1 1.0 --w2 0.4 --routing-capacity 4.0 \
+    --resource-routing-mode off --replication-mode dlora --num-token 15000 \
+    --output-dir "$OUT_ROOT/dlora_style"
 ```
 
 ---

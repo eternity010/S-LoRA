@@ -74,7 +74,7 @@ python -m benchmarks.workload_v2.performance_replay \
 更换 `--trace` 即按 manifest 中的实际速率和时长回放，不另传 duration/RPS。
 
 对比 RR 使用 `--routing-strategy round-robin`；QL 使用 `adapter-aware` 加
-`--load-metric queue_length`；TC-Active 使用 `token_count_active`，等待态消融用
+`--load-metric queue_length`；`dLoRA-Style` 外部编排基线使用 `--load-metric active_requests --routing-capacity 4.0 --resource-routing-mode off --replication-mode dlora`；TC-Active 使用 `token_count_active`，等待态消融用
 `token_count` 或 `rwpt`。对比时保持 trace、物理 GPU、pool 和其他资源设置一致。
 beta/w2 是候选配置，不自动搜索，也不声称最优。
 
@@ -84,7 +84,7 @@ beta/w2 是候选配置，不自动搜索，也不声称最优。
 
 - `--routing-capacity <float>`：显式传入单卡标定算力容量（L40 + LLaMA-2-7B 标定值 `8993.4`，见 [CAPACITY_CALIBRATION.md](CAPACITY_CALIBRATION.md)）；
 - `--resource-routing-mode {off,guard}`（默认 `off`）：启用 Layer 2 保亲和统一显存池准入护栏；启用后顶层 `summary.json` 自动记录 `resource_routing` 遥测块（`comparable_coverage`、`same_cache_switches`、`cache_break_switches`、`blocked_cache_breaks` 等）；
-- `--replication-mode {off,conflict,popularity}`（默认 `off`）：启用 Layer 3 动态副本机制（`conflict` 为冲突驱动预算感知终版，默认 `kv_headroom=2048` / Worker 滞回 `1024`、`window=4.0s`、`protection=8.0s`；`popularity` 为纯 QPS 热度复制对照基线，4s 窗口 `>= 4` 次即按 QPS 排序复制且无 KV 余量门控/4s 孤本护盾）；启用后顶层 `summary.json` 自动记录 `replication` 与 `worker_preload_stats` 遥测块。
+- `--replication-mode {off,conflict,popularity,dlora}`（默认 `off`）：启用 Layer 3 或外部基线动态副本机制（`conflict` 为冲突驱动预算感知终版，默认 `kv_headroom=2048` / Worker 滞回 `1024`、`window=4.0s`、`protection=8.0s`；`popularity` 为纯 QPS 热度复制对照基线，4s 窗口 `>= 4` 次即按 QPS 排序复制且无 KV 余量门控/4s 孤本护盾；`dlora` 为 OSDI'24 `dLoRA-Style` 外部基线，全局 `4.0s` 重均衡节拍 + 90% 池占比 / 请求数失衡双触发 + 10s 窗请求份额缺口选副本且无 KV/孤本护盾）；启用后顶层 `summary.json` 自动记录 `replication` 与 `worker_preload_stats` 遥测块。
 
 完整三层推荐命令示例（正式双 L40 配置）：
 
